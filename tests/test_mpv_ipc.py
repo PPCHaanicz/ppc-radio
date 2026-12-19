@@ -27,11 +27,18 @@ def test_mpv_command_omits_ao_for_auto(tmp_path: Path) -> None:
     assert not any(arg.startswith("--ao=") for arg in auto_cmd)
 
     alsa_backend = MpvAudioBackend(
-        AudioConfig(ao="alsa", audio_device="alsa/default", ipc_socket=sock)
+        AudioConfig(
+            ao="alsa",
+            audio_device="alsa/default",
+            ipc_socket=sock,
+            extra_args=("--audio-buffer=1", "--pulse-latency-hacks=no"),
+        )
     )
     alsa_cmd = alsa_backend._build_command("/usr/bin/mpv", sock)
     assert "--ao=alsa" in alsa_cmd
     assert "--audio-device=alsa/default" in alsa_cmd
+    assert "--audio-buffer=1" in alsa_cmd
+    assert "--pulse-latency-hacks=no" in alsa_cmd
 
 
 def test_mpv_ipc_commands_and_eof_filtering(tmp_path: Path) -> None:

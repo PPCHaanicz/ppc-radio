@@ -53,6 +53,7 @@ class AudioConfig:
     volume_max: int = 100
     default_volume: int = 70
     priority_min_volume: int = 60
+    extra_args: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +125,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         volume_max=int(audio_raw.get("volume_max", 100)),
         default_volume=int(audio_raw.get("default_volume", 70)),
         priority_min_volume=int(audio_raw.get("priority_min_volume", 60)),
+        extra_args=tuple(str(a) for a in audio_raw.get("extra_args", ())),
     )
 
     pin_raw = hardware_raw.get("amp_standby_gpio_pin")

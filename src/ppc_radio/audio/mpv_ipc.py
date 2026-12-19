@@ -87,6 +87,8 @@ class MpvAudioBackend:
             cmd.append(f"--ao={ao}")
         if self._config.audio_device:
             cmd.append(f"--audio-device={self._config.audio_device}")
+        if self._config.extra_args:
+            cmd.extend(self._config.extra_args)
         return cmd
 
     async def _connect_socket_with_retry(self, sock_path: Path, timeout_sec: float) -> None:

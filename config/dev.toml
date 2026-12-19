@@ -15,6 +15,9 @@ audio_device = ""
 volume_max = 100
 default_volume = 70
 priority_min_volume = 60
+# Optional extra flags passed to mpv (e.g. for WSLg audio buffering):
+# extra_args = ["--audio-buffer=1", "--pulse-latency-hacks=no"]
+extra_args = []
 
 [hardware]
 power_controller = "noop"
