@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ppc_radio.domain.models import Playlist, Track
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -20,12 +20,17 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         artist TEXT NOT NULL DEFAULT '',
         album TEXT NOT NULL DEFAULT '',
         filename TEXT NOT NULL UNIQUE,
+        folder TEXT NOT NULL DEFAULT '',
         original_filename TEXT NOT NULL,
         mime_type TEXT NOT NULL DEFAULT '',
         duration_sec REAL NOT NULL,
         size_bytes INTEGER NOT NULL,
         created_at TEXT NOT NULL
     )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_tracks_folder
+        ON tracks(folder)
     """,
     """
     CREATE TABLE IF NOT EXISTS playlists (
@@ -126,6 +131,28 @@ class Database:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK;")
                 raise
+            return
+
+        if current_version < 2:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(tracks);").fetchall()
+                }
+                if "folder" not in cols:
+                    conn.execute(
+                        "ALTER TABLE tracks ADD COLUMN folder TEXT NOT NULL DEFAULT '';"
+                    )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_tracks_folder ON tracks(folder);"
+                )
+                conn.execute("PRAGMA user_version = 2;")
+                conn.execute("COMMIT;")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
 
     # ------------------------------------------------------------------
     # Tracks
@@ -139,9 +166,9 @@ class Database:
                 conn.execute(
                     """
                     INSERT INTO tracks (
-                        id, title, artist, album, filename, original_filename,
+                        id, title, artist, album, filename, folder, original_filename,
                         mime_type, duration_sec, size_bytes, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         track.id,
@@ -149,6 +176,7 @@ class Database:
                         track.artist,
                         track.album,
                         track.filename,
+                        track.folder,
                         track.original_filename,
                         track.mime_type,
                         track.duration_sec,
@@ -171,13 +199,57 @@ class Database:
             ).fetchone()
             return self._row_to_track(row) if row else None
 
-    def list_tracks(self) -> list[Track]:
+    def list_tracks(self, *, folder: str | None = None) -> list[Track]:
         with self._lock:
             conn = self._require_conn()
-            rows = conn.execute(
-                "SELECT * FROM tracks ORDER BY created_at DESC, title ASC"
-            ).fetchall()
+            if folder is None:
+                rows = conn.execute(
+                    "SELECT * FROM tracks ORDER BY folder ASC, created_at DESC, title ASC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM tracks WHERE folder = ? ORDER BY created_at DESC, title ASC",
+                    (folder,),
+                ).fetchall()
             return [self._row_to_track(r) for r in rows]
+
+    def update_track(
+        self,
+        track_id: str,
+        *,
+        title: str | None = None,
+        folder: str | None = None,
+        filename: str | None = None,
+    ) -> Track:
+        with self._lock:
+            conn = self._require_conn()
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM tracks WHERE id = ?", (track_id,)
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK;")
+                    raise NotFoundError(f"Track not found: {track_id}")
+
+                new_title = title if title is not None else row["title"]
+                new_folder = folder if folder is not None else row["folder"]
+                new_filename = filename if filename is not None else row["filename"]
+
+                conn.execute(
+                    "UPDATE tracks SET title = ?, folder = ?, filename = ? WHERE id = ?",
+                    (new_title, new_folder, new_filename, track_id),
+                )
+                conn.execute("COMMIT;")
+                updated = conn.execute(
+                    "SELECT * FROM tracks WHERE id = ?", (track_id,)
+                ).fetchone()
+                assert updated is not None
+                return self._row_to_track(updated)
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
 
     def delete_track(self, track_id: str) -> Track | None:
         with self._lock:
@@ -457,6 +529,7 @@ class Database:
             artist=row["artist"],
             album=row["album"],
             filename=row["filename"],
+            folder=row["folder"],
             original_filename=row["original_filename"],
             mime_type=row["mime_type"],
             duration_sec=float(row["duration_sec"]),

@@ -57,10 +57,25 @@
       <section class="card">
         <div class="section-header">
           <h2>Library</h2>
-          <span id="track-count" class="muted">0 tracks</span>
+          <div class="btn-group">
+            <span id="track-count" class="muted">0 tracks</span>
+            <button id="btn-rescan" class="btn btn-sm" title="Scan audio directory for manually added or removed files">Rescan</button>
+          </div>
+        </div>
+
+        <div class="folder-toolbar">
+          <div id="folder-chips" class="folder-chips"></div>
+          <form id="create-folder-form" class="inline-form compact-form">
+            <input id="new-folder-path" type="text" placeholder="New subfolder (e.g. ambient/rain)..." required />
+            <button type="submit" class="btn btn-sm">+ Folder</button>
+          </form>
         </div>
 
         <div id="dropzone" class="dropzone">
+          <div class="upload-target-row">
+            <label for="upload-folder-select" class="muted small">Upload into:</label>
+            <select id="upload-folder-select" aria-label="Target upload folder"></select>
+          </div>
           <p>Drop audio files here or <label class="file-link" for="file-input">browse</label></p>
           <input id="file-input" type="file" accept="audio/*" multiple hidden />
           <p id="upload-status" class="muted small">Streams directly to disk (MP3, FLAC, WAV, OGG, Opus, M4A)</p>
@@ -75,6 +90,7 @@
           <div class="section-header">
             <h2>Queue</h2>
             <div class="btn-group">
+              <button id="btn-shuffle-queue" class="btn btn-sm" title="Shuffle upcoming normal queue">Shuffle</button>
               <button id="btn-clear-normal" class="btn btn-sm">Clear Normal</button>
               <button id="btn-clear-priority" class="btn btn-sm btn-priority-outline">Clear Priority</button>
             </div>

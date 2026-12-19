@@ -30,6 +30,7 @@ class Track:
     duration_sec: float
     size_bytes: int
     created_at: str
+    folder: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -38,6 +39,7 @@ class Track:
             "artist": self.artist,
             "album": self.album,
             "filename": self.filename,
+            "folder": self.folder,
             "original_filename": self.original_filename,
             "mime_type": self.mime_type,
             "duration_sec": round(self.duration_sec, 3),

@@ -1,4 +1,4 @@
-"""Atomic chunked file staging, mutagen metadata validation, and boot reconciliation."""
+"""Atomic chunked file staging, subfolder management, mutagen validation, and library scanning."""
 
 from __future__ import annotations
 
@@ -6,15 +6,17 @@ import asyncio
 import logging
 import os
 import uuid
+from collections import Counter
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 import mutagen
 
 from ppc_radio.config import StorageConfig
 from ppc_radio.domain.models import Playlist, Track
-from ppc_radio.storage.db import Database, utc_now_iso
+from ppc_radio.storage.db import Database, NotFoundError, utc_now_iso
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +60,19 @@ class InvalidAudioError(StorageError):
 class ReconciliationReport:
     removed_staging_files: int
     removed_stale_db_rows: int
-    quarantined_orphan_files: int
+    imported_tracks: int
+    quarantined_corrupt_files: int
+    skipped_invalid_files: int = 0
+    removed_track_ids: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "removed_staging_files": self.removed_staging_files,
+            "removed_stale_db_rows": self.removed_stale_db_rows,
+            "imported_tracks": self.imported_tracks,
+            "quarantined_corrupt_files": self.quarantined_corrupt_files,
+            "skipped_invalid_files": self.skipped_invalid_files,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +83,30 @@ class ParsedAudioMeta:
     duration_sec: float
     mime_type: str
     extension: str
+
+
+def normalize_folder(raw: str | None) -> str:
+    """Validate and normalize a relative audio subfolder path to POSIX form ('' for root)."""
+    if raw is None:
+        return ""
+    cleaned = raw.replace("\\", "/").strip()
+    if not cleaned or cleaned == "/":
+        return ""
+    if "\x00" in cleaned:
+        raise ValueError("Folder path contains invalid characters.")
+
+    raw_parts = cleaned.strip("/").split("/")
+    parts: list[str] = []
+    for part in raw_parts:
+        seg = part.strip()
+        if not seg or seg in {".", ".."}:
+            raise ValueError(f"Invalid folder path segment in {raw!r}.")
+        if seg.startswith("."):
+            raise ValueError("Hidden folder names starting with '.' are not allowed.")
+        if any(ord(ch) < 32 for ch in seg):
+            raise ValueError("Folder path contains control characters.")
+        parts.append(seg)
+    return "/".join(parts)
 
 
 def fsync_dir(directory: Path) -> None:
@@ -170,7 +208,7 @@ def _parse_audio_file(
 
 
 class MediaStore:
-    """Coordinates SQLite metadata with atomic on-disk audio file management."""
+    """Coordinates SQLite metadata with atomic on-disk audio file and subfolder management."""
 
     def __init__(self, config: StorageConfig, db: Database) -> None:
         self._config = config
@@ -191,31 +229,50 @@ class MediaStore:
         self._config.staging_dir.mkdir(parents=True, exist_ok=True)
         self._config.quarantine_dir.mkdir(parents=True, exist_ok=True)
         self._db.open()
-        return self.reconcile()
+        return self.reconcile(sweep_staging=True, quarantine_corrupt=True)
 
     def close(self) -> None:
         self._db.close()
 
-    def track_path(self, track: Track) -> Path:
-        return self._config.audio_dir / track.filename
+    def _safe_audio_path(self, rel_posix: str) -> Path:
+        root = self._config.audio_dir.resolve()
+        candidate = (root / PurePosixPath(rel_posix)).resolve()
+        if not candidate.is_relative_to(root):
+            raise ValueError(f"Path escapes audio directory: {rel_posix!r}")
+        return candidate
 
-    def reconcile(self) -> ReconciliationReport:
-        """Boot-time integrity check: sweep staging, drop missing DB rows, quarantine orphans."""
+    def track_path(self, track: Track) -> Path:
+        return self._safe_audio_path(track.filename)
+
+    def reconcile(
+        self,
+        *,
+        sweep_staging: bool = True,
+        quarantine_corrupt: bool = True,
+    ) -> ReconciliationReport:
+        """Sync SQLite with audio_dir recursively: import manual files, prune missing rows."""
         removed_staging = 0
-        for entry in self._config.staging_dir.iterdir():
-            if entry.is_file():
-                _safe_unlink(entry)
-                removed_staging += 1
-        if removed_staging:
-            fsync_dir(self._config.staging_dir)
-            logger.warning("Reconciliation removed %d incomplete staging file(s).", removed_staging)
+        if sweep_staging:
+            for entry in self._config.staging_dir.iterdir():
+                if entry.is_file():
+                    _safe_unlink(entry)
+                    removed_staging += 1
+            if removed_staging:
+                fsync_dir(self._config.staging_dir)
+                logger.warning(
+                    "Reconciliation removed %d incomplete staging file(s).", removed_staging
+                )
 
         tracks = self._db.list_tracks()
-        known_filenames: set[str] = set()
+        known_rel_paths: set[str] = set()
         removed_stale = 0
+        removed_ids: list[str] = []
         for track in tracks:
-            expected_path = self.track_path(track)
-            if not expected_path.is_file():
+            try:
+                expected_path = self.track_path(track)
+            except ValueError:
+                expected_path = None
+            if expected_path is None or not expected_path.is_file():
                 logger.warning(
                     "Reconciliation removing stale DB track %s (%s): file missing on disk.",
                     track.id,
@@ -223,38 +280,147 @@ class MediaStore:
                 )
                 self._db.delete_track(track.id)
                 removed_stale += 1
+                removed_ids.append(track.id)
             else:
-                known_filenames.add(track.filename)
+                known_rel_paths.add(track.filename)
 
+        imported = 0
         quarantined = 0
-        for entry in self._config.audio_dir.iterdir():
-            if entry.is_file() and entry.name not in known_filenames:
-                target = self._config.quarantine_dir / entry.name
-                if target.exists():
-                    target = self._config.quarantine_dir / f"{uuid.uuid4().hex}_{entry.name}"
-                logger.warning(
-                    "Reconciliation quarantining orphaned audio file %s -> %s",
-                    entry.name,
-                    target.name,
+        skipped_invalid = 0
+        audio_root = self._config.audio_dir.resolve()
+        quarantined_dirs: set[Path] = set()
+
+        for dirpath_str, dirnames, filenames in os.walk(audio_root):
+            # Skip hidden directories (e.g., .Trash, .AppleDouble)
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            dirpath = Path(dirpath_str)
+            rel_dir = dirpath.relative_to(audio_root)
+            folder = "" if rel_dir == Path(".") else rel_dir.as_posix()
+
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                entry = dirpath / fname
+                rel_posix = f"{folder}/{fname}" if folder else fname
+                if rel_posix in known_rel_paths:
+                    continue
+                if entry.suffix.lower() not in ALLOWED_EXTENSIONS:
+                    # Leave non-audio companion files (e.g. cover.jpg, notes.txt) untouched
+                    continue
+
+                try:
+                    meta = _parse_audio_file(entry, fname)
+                except InvalidAudioError as exc:
+                    if quarantine_corrupt:
+                        target = self._config.quarantine_dir / fname
+                        if target.exists():
+                            target = self._config.quarantine_dir / f"{uuid.uuid4().hex}_{fname}"
+                        logger.warning(
+                            "Reconciliation quarantining corrupt audio file %s (%s) -> %s",
+                            rel_posix,
+                            exc,
+                            target.name,
+                        )
+                        os.replace(entry, target)
+                        quarantined += 1
+                        quarantined_dirs.add(dirpath)
+                    else:
+                        logger.warning(
+                            "Library scan skipping unreadable audio file %s: %s",
+                            rel_posix,
+                            exc,
+                        )
+                        skipped_invalid += 1
+                    continue
+
+                track = Track(
+                    id=uuid.uuid4().hex,
+                    title=meta.title,
+                    artist=meta.artist,
+                    album=meta.album,
+                    filename=rel_posix,
+                    folder=folder,
+                    original_filename=fname,
+                    mime_type=meta.mime_type,
+                    duration_sec=meta.duration_sec,
+                    size_bytes=entry.stat().st_size,
+                    created_at=utc_now_iso(),
                 )
-                os.replace(entry, target)
-                quarantined += 1
+                self._db.add_track(track)
+                known_rel_paths.add(rel_posix)
+                imported += 1
+
         if quarantined:
-            fsync_dir(self._config.audio_dir)
+            for d in quarantined_dirs:
+                fsync_dir(d)
             fsync_dir(self._config.quarantine_dir)
 
         report = ReconciliationReport(
             removed_staging_files=removed_staging,
             removed_stale_db_rows=removed_stale,
-            quarantined_orphan_files=quarantined,
+            imported_tracks=imported,
+            quarantined_corrupt_files=quarantined,
+            skipped_invalid_files=skipped_invalid,
+            removed_track_ids=tuple(removed_ids),
         )
         logger.info(
-            "Storage reconciliation complete: staging_cleaned=%d stale_rows=%d quarantined=%d",
+            "Library reconciliation complete: staging_cleaned=%d stale_rows=%d imported=%d quarantined=%d skipped=%d",
             report.removed_staging_files,
             report.removed_stale_db_rows,
-            report.quarantined_orphan_files,
+            report.imported_tracks,
+            report.quarantined_corrupt_files,
+            report.skipped_invalid_files,
         )
         return report
+
+    async def scan_library(self) -> ReconciliationReport:
+        """On-demand live scan of audio_dir (safe while uploads are in progress)."""
+        return await asyncio.to_thread(
+            self.reconcile, sweep_staging=False, quarantine_corrupt=False
+        )
+
+    # ------------------------------------------------------------------
+    # Folders
+    # ------------------------------------------------------------------
+
+    def _create_folder_sync(self, folder: str) -> str:
+        norm = normalize_folder(folder)
+        if not norm:
+            raise ValueError("Folder name cannot be empty.")
+        target = self._safe_audio_path(norm)
+        target.mkdir(parents=True, exist_ok=True)
+        fsync_dir(target)
+        if target.parent != target:
+            fsync_dir(target.parent)
+        return norm
+
+    async def create_folder(self, folder: str) -> str:
+        return await asyncio.to_thread(self._create_folder_sync, folder)
+
+    def _list_folders_sync(self) -> list[dict[str, Any]]:
+        tracks = self._db.list_tracks()
+        counts = Counter(t.folder for t in tracks)
+
+        folder_set: set[str] = {""}
+        folder_set.update(counts.keys())
+
+        audio_root = self._config.audio_dir.resolve()
+        if audio_root.exists():
+            for dirpath_str, dirnames, _ in os.walk(audio_root):
+                dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+                rel_dir = Path(dirpath_str).relative_to(audio_root)
+                if rel_dir != Path("."):
+                    folder_set.add(rel_dir.as_posix())
+
+        ordered = [""] + sorted(f for f in folder_set if f)
+        return [{"path": path, "track_count": counts.get(path, 0)} for path in ordered]
+
+    async def list_folders(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_folders_sync)
+
+    # ------------------------------------------------------------------
+    # Atomic Streaming Uploads & Track Mutations
+    # ------------------------------------------------------------------
 
     async def ingest_stream(
         self,
@@ -262,8 +428,10 @@ class MediaStore:
         original_filename: str,
         *,
         title_override: str | None = None,
+        folder: str = "",
     ) -> Track:
         """Stream upload chunks directly to staging, validate, fsync, replace, and insert DB row."""
+        norm_folder = normalize_folder(folder)
         clean_orig = Path(original_filename or "upload").name
         track_id = uuid.uuid4().hex
         part_path = self._config.staging_dir / f"{track_id}.part"
@@ -292,6 +460,7 @@ class MediaStore:
                 clean_orig,
                 total_bytes,
                 title_override,
+                norm_folder,
             )
         except Exception:
             _safe_unlink(part_path)
@@ -309,20 +478,24 @@ class MediaStore:
         original_filename: str,
         size_bytes: int,
         title_override: str | None,
+        folder: str,
     ) -> Track:
         meta = _parse_audio_file(part_path, original_filename, title_override=title_override)
-        final_filename = f"{track_id}{meta.extension}"
-        final_path = self._config.audio_dir / final_filename
+        basename = f"{track_id}{meta.extension}"
+        rel_posix = f"{folder}/{basename}" if folder else basename
+        final_path = self._safe_audio_path(rel_posix)
+        final_path.parent.mkdir(parents=True, exist_ok=True)
 
         os.replace(part_path, final_path)
-        fsync_dir(self._config.audio_dir)
+        fsync_dir(final_path.parent)
 
         track = Track(
             id=track_id,
             title=meta.title,
             artist=meta.artist,
             album=meta.album,
-            filename=final_filename,
+            filename=rel_posix,
+            folder=folder,
             original_filename=original_filename,
             mime_type=meta.mime_type,
             duration_sec=meta.duration_sec,
@@ -333,9 +506,68 @@ class MediaStore:
             self._db.add_track(track)
         except Exception:
             _safe_unlink(final_path)
-            fsync_dir(self._config.audio_dir)
+            fsync_dir(final_path.parent)
             raise
         return track
+
+    def _update_track_sync(
+        self,
+        track_id: str,
+        *,
+        folder: str | None = None,
+        title: str | None = None,
+    ) -> Track:
+        existing = self._db.get_track(track_id)
+        if existing is None:
+            raise NotFoundError(f"Track not found: {track_id}")
+
+        clean_title: str | None = None
+        if title is not None:
+            clean_title = title.strip()
+            if not clean_title:
+                raise ValueError("Track title cannot be empty.")
+
+        new_folder = existing.folder
+        new_rel_posix = existing.filename
+        if folder is not None:
+            target_folder = normalize_folder(folder)
+            if target_folder != existing.folder:
+                src_path = self.track_path(existing)
+                basename = PurePosixPath(existing.filename).name
+                candidate_rel = f"{target_folder}/{basename}" if target_folder else basename
+                dst_path = self._safe_audio_path(candidate_rel)
+                if dst_path.exists():
+                    stem = Path(basename).stem
+                    suffix = Path(basename).suffix
+                    basename = f"{stem}_{uuid.uuid4().hex[:8]}{suffix}"
+                    candidate_rel = f"{target_folder}/{basename}" if target_folder else basename
+                    dst_path = self._safe_audio_path(candidate_rel)
+
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(src_path, dst_path)
+                fsync_dir(dst_path.parent)
+                if src_path.parent != dst_path.parent and src_path.parent.exists():
+                    fsync_dir(src_path.parent)
+                new_folder = target_folder
+                new_rel_posix = candidate_rel
+
+        return self._db.update_track(
+            track_id,
+            title=clean_title,
+            folder=new_folder,
+            filename=new_rel_posix,
+        )
+
+    async def update_track(
+        self,
+        track_id: str,
+        *,
+        folder: str | None = None,
+        title: str | None = None,
+    ) -> Track:
+        return await asyncio.to_thread(
+            self._update_track_sync, track_id, folder=folder, title=title
+        )
 
     async def delete_track(self, track_id: str) -> Track | None:
         return await asyncio.to_thread(self._delete_track_sync, track_id)
@@ -344,13 +576,16 @@ class MediaStore:
         deleted = self._db.delete_track(track_id)
         if deleted is None:
             return None
-        _safe_unlink(self.track_path(deleted))
-        fsync_dir(self._config.audio_dir)
+        target = self.track_path(deleted)
+        _safe_unlink(target)
+        if target.parent.exists():
+            fsync_dir(target.parent)
         return deleted
 
     # Async convenience wrappers around DB methods so event loop stays responsive
-    async def list_tracks(self) -> list[Track]:
-        return await asyncio.to_thread(self._db.list_tracks)
+    async def list_tracks(self, *, folder: str | None = None) -> list[Track]:
+        norm = normalize_folder(folder) if folder is not None else None
+        return await asyncio.to_thread(self._db.list_tracks, folder=norm)
 
     async def get_track(self, track_id: str) -> Track | None:
         return await asyncio.to_thread(self._db.get_track, track_id)

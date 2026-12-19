@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 import uuid
 from collections import deque
@@ -17,6 +18,7 @@ from ppc_radio.domain.models import (
     PlaybackStatus,
     QueueItem,
     QueueTier,
+    Track,
 )
 from ppc_radio.hardware.base import PowerController
 from ppc_radio.storage.db import NotFoundError
@@ -185,17 +187,25 @@ class PlaybackController:
             return self._emit_state_locked()
 
     async def enqueue_playlist(
-        self, playlist_id: str, *, replace: bool = False
+        self,
+        playlist_id: str,
+        *,
+        replace: bool = False,
+        shuffle: bool = False,
     ) -> PlaybackSnapshot:
-        """Load a playlist's tracks into the normal queue (optionally replacing current queue)."""
+        """Load a playlist's tracks into the normal queue (optionally replacing and/or shuffling)."""
         playlist = await self._media_store.get_playlist(playlist_id)
         if playlist is None:
             raise NotFoundError(f"Playlist not found: {playlist_id}")
 
+        tracks = list(playlist.tracks)
+        if shuffle and len(tracks) > 1:
+            random.shuffle(tracks)
+
         async with self._lock:
             items = [
                 QueueItem(uid=uuid.uuid4().hex, track=t, tier=QueueTier.NORMAL)
-                for t in playlist.tracks
+                for t in tracks
             ]
             if replace:
                 self._normal_queue.clear()
@@ -333,6 +343,55 @@ class PlaybackController:
                 self._normal_queue.clear()
             if tier in {"priority", "all"}:
                 self._priority_queue.clear()
+            return self._emit_state_locked()
+
+    async def shuffle_queue(self) -> PlaybackSnapshot:
+        """Shuffle upcoming tracks in the normal queue without interrupting current playback."""
+        async with self._lock:
+            if len(self._normal_queue) > 1:
+                items = list(self._normal_queue)
+                random.shuffle(items)
+                self._normal_queue = deque(items)
+            return self._emit_state_locked()
+
+    async def handle_track_updated(self, track: Track) -> PlaybackSnapshot:
+        """Keep queued/active Track metadata and paths in sync after a move or rename."""
+        async with self._lock:
+            self._normal_queue = deque(
+                QueueItem(uid=i.uid, track=track, tier=i.tier)
+                if i.track.id == track.id
+                else i
+                for i in self._normal_queue
+            )
+            self._priority_queue = deque(
+                QueueItem(uid=i.uid, track=track, tier=i.tier)
+                if i.track.id == track.id
+                else i
+                for i in self._priority_queue
+            )
+            if (
+                self._current_item is not None
+                and self._current_item.track.id == track.id
+            ):
+                self._current_item = QueueItem(
+                    uid=self._current_item.uid,
+                    track=track,
+                    tier=self._current_item.tier,
+                )
+            if (
+                self._interrupted_state is not None
+                and self._interrupted_state.queue_item.track.id == track.id
+            ):
+                self._interrupted_state = InterruptedState(
+                    queue_item=QueueItem(
+                        uid=self._interrupted_state.queue_item.uid,
+                        track=track,
+                        tier=self._interrupted_state.queue_item.tier,
+                    ),
+                    position_sec=self._interrupted_state.position_sec,
+                    was_playing=self._interrupted_state.was_playing,
+                    previous_volume=self._interrupted_state.previous_volume,
+                )
             return self._emit_state_locked()
 
     async def set_volume(self, level: int) -> PlaybackSnapshot:

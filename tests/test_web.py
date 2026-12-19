@@ -76,6 +76,60 @@ def test_web_upload_playback_priority_and_playlists(app_config: AppConfig) -> No
         assert state["track_id"] is None
 
 
+def test_web_subfolders_manual_rescan_and_shuffle_api(app_config: AppConfig) -> None:
+    app = build_app(app_config, mock_auto_eof=False)
+    with TestClient(app) as client:
+        # Create subfolder and upload into it
+        cf = client.post("/api/folders", json={"path": "ambient/nature"})
+        assert cf.status_code == 201
+        assert cf.json()["path"] == "ambient/nature"
+
+        up = client.post(
+            "/api/tracks/upload",
+            content=make_wav_bytes(10.0),
+            headers={"X-Filename": "rain.wav", "X-Folder": "ambient/nature"},
+        )
+        assert up.status_code == 201
+        t_up = up.json()
+        assert t_up["folder"] == "ambient/nature"
+
+        # Manually drop an audio file into a new subfolder on disk and trigger live rescan
+        manual_dir = app_config.storage.audio_dir / "manual_album"
+        manual_dir.mkdir(parents=True)
+        (manual_dir / "dropped.wav").write_bytes(make_wav_bytes(8.0))
+
+        scan = client.post("/api/library/scan")
+        assert scan.status_code == 200
+        assert scan.json()["imported_tracks"] == 1
+
+        # Filter tracks by folder
+        manual_tracks = client.get("/api/tracks?folder=manual_album").json()["tracks"]
+        assert len(manual_tracks) == 1
+        t_manual = manual_tracks[0]
+        assert t_manual["folder"] == "manual_album"
+
+        # Move manual track to ambient/nature
+        moved = client.patch(
+            f"/api/tracks/{t_manual['id']}", json={"folder": "ambient/nature"}
+        )
+        assert moved.status_code == 200
+        assert moved.json()["folder"] == "ambient/nature"
+
+        # Playlist shuffle & queue shuffle endpoints
+        pl = client.post("/api/playlists", json={"name": "Nature"}).json()
+        client.post(f"/api/playlists/{pl['id']}/tracks", json={"track_id": t_up["id"]})
+        client.post(f"/api/playlists/{pl['id']}/tracks", json={"track_id": t_manual["id"]})
+
+        snap = client.post(
+            f"/api/playlists/{pl['id']}/play", json={"replace": True, "shuffle": True}
+        ).json()
+        assert snap["status"] == "playing"
+        assert snap["track_id"] in {t_up["id"], t_manual["id"]}
+
+        shuf_q = client.post("/api/queue/shuffle")
+        assert shuf_q.status_code == 200
+
+
 def test_sse_emits_initial_state_and_live_updates(app_config: AppConfig) -> None:
     import asyncio
 

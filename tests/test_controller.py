@@ -183,3 +183,52 @@ def test_debounced_volume_persistence(app_config: AppConfig) -> None:
             await _teardown(store, audio, power, bus, ctrl)
 
     asyncio.run(run())
+
+
+def test_playlist_shuffle_and_queue_shuffle(app_config: AppConfig) -> None:
+    import random
+
+    async def run() -> None:
+        store, audio, power, bus, ctrl = await _setup_controller(app_config)
+        try:
+            tracks = []
+            for i in range(8):
+                t = await store.ingest_stream(
+                    bytes_to_chunks(make_wav_bytes(10.0)), f"track_{i}.wav"
+                )
+                tracks.append(t)
+
+            pl = await store.create_playlist("Mix")
+            for t in tracks:
+                await store.add_track_to_playlist(pl.id, t.id)
+
+            original_ids = [t.id for t in tracks]
+
+            random.seed(12345)
+            snap = await ctrl.enqueue_playlist(pl.id, replace=True, shuffle=True)
+            assert snap.current_item is not None
+            shuffled_ids = [snap.current_item.track.id] + [
+                item.track.id for item in snap.normal_queue
+            ]
+            # Exact same set of tracks, randomized order, saved playlist order untouched
+            assert sorted(shuffled_ids) == sorted(original_ids)
+            assert shuffled_ids != original_ids
+
+            saved_pl = await store.get_playlist(pl.id)
+            assert saved_pl is not None
+            assert [t.id for t in saved_pl.tracks] == original_ids
+
+            # Shuffling upcoming queue keeps active track playing and shuffles remaining items
+            current_before = snap.current_item.track.id
+            upcoming_before = [item.track.id for item in snap.normal_queue]
+            random.seed(999)
+            snap_after = await ctrl.shuffle_queue()
+            assert snap_after.current_item is not None
+            assert snap_after.current_item.track.id == current_before
+            upcoming_after = [item.track.id for item in snap_after.normal_queue]
+            assert sorted(upcoming_after) == sorted(upcoming_before)
+            assert upcoming_after != upcoming_before
+        finally:
+            await _teardown(store, audio, power, bus, ctrl)
+
+    asyncio.run(run())

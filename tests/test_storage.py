@@ -11,7 +11,12 @@ import pytest
 from conftest import bytes_to_chunks, make_wav_bytes
 from ppc_radio.config import StorageConfig
 from ppc_radio.storage.db import Database, DuplicatePlaylistError
-from ppc_radio.storage.files import InvalidAudioError, MediaStore, UploadTooLargeError
+from ppc_radio.storage.files import (
+    InvalidAudioError,
+    MediaStore,
+    UploadTooLargeError,
+    normalize_folder,
+)
 
 
 def test_sqlite_crash_safe_pragmas(tmp_path: Path) -> None:
@@ -90,16 +95,16 @@ def test_upload_size_limit_enforced(tmp_path: Path) -> None:
         store.close()
 
 
-def test_boot_reconciliation_sweeps_staging_stale_rows_and_orphans(tmp_path: Path) -> None:
+def test_boot_reconciliation_imports_manual_files_and_quarantines_corrupt(tmp_path: Path) -> None:
     cfg = StorageConfig(data_dir=tmp_path / "data", max_upload_mb=5)
     store = MediaStore(cfg, Database(cfg.db_path))
     store.initialize()
     try:
-        # 1. Valid track stays intact
+        # 1. Valid uploaded track stays intact
         valid = asyncio.run(
             store.ingest_stream(bytes_to_chunks(make_wav_bytes(1.5)), "keep.wav")
         )
-        # 2. Track whose backing file vanished (simulate torn power loss)
+        # 2. Track whose backing file vanished (simulate manual removal or torn write)
         missing = asyncio.run(
             store.ingest_stream(bytes_to_chunks(make_wav_bytes(1.5)), "gone.wav")
         )
@@ -108,20 +113,109 @@ def test_boot_reconciliation_sweeps_staging_stale_rows_and_orphans(tmp_path: Pat
         # 3. Incomplete staged .part file
         (cfg.staging_dir / "aborted.part").write_bytes(b"partial upload")
 
-        # 4. Orphaned file in audio_dir with no DB row
-        (cfg.audio_dir / "orphan_file.wav").write_bytes(make_wav_bytes(1.0))
+        # 4. Manually placed valid audio file in a nested subfolder -> auto-imported
+        nested = cfg.audio_dir / "ambient" / "rain"
+        nested.mkdir(parents=True)
+        (nested / "storm.wav").write_bytes(make_wav_bytes(2.5))
+        # Non-audio companion file -> left untouched
+        (nested / "cover.jpg").write_bytes(b"jpegbytes")
 
-        report = store.reconcile()
+        # 5. Corrupt audio file -> quarantined on boot reconciliation
+        (cfg.audio_dir / "corrupt.wav").write_bytes(b"not valid wav")
+
+        report = store.reconcile(sweep_staging=True, quarantine_corrupt=True)
         assert report.removed_staging_files == 1
         assert report.removed_stale_db_rows == 1
-        assert report.quarantined_orphan_files == 1
+        assert report.imported_tracks == 1
+        assert report.quarantined_corrupt_files == 1
 
         remaining_tracks = asyncio.run(store.list_tracks())
-        assert [t.id for t in remaining_tracks] == [valid.id]
+        by_filename = {t.filename: t for t in remaining_tracks}
+        assert valid.filename in by_filename
+        assert "ambient/rain/storm.wav" in by_filename
+        assert by_filename["ambient/rain/storm.wav"].folder == "ambient/rain"
+        assert (nested / "cover.jpg").is_file()
         assert list(cfg.staging_dir.iterdir()) == []
-        assert (cfg.quarantine_dir / "orphan_file.wav").is_file()
+        assert (cfg.quarantine_dir / "corrupt.wav").is_file()
     finally:
         store.close()
+
+
+def test_subfolder_upload_move_and_path_validation(tmp_path: Path) -> None:
+    assert normalize_folder("") == ""
+    assert normalize_folder("  /ambient\\rain/ ") == "ambient/rain"
+    for bad in ("../escape", "a/../b", ".hidden", "a/.secret"):
+        with pytest.raises(ValueError):
+            normalize_folder(bad)
+
+    cfg = StorageConfig(data_dir=tmp_path / "data", max_upload_mb=5)
+    store = MediaStore(cfg, Database(cfg.db_path))
+    store.initialize()
+    try:
+        asyncio.run(store.create_folder("chill/lofi"))
+        track = asyncio.run(
+            store.ingest_stream(
+                bytes_to_chunks(make_wav_bytes(2.0)),
+                original_filename="beats.wav",
+                folder="chill/lofi",
+            )
+        )
+        assert track.folder == "chill/lofi"
+        assert track.filename.startswith("chill/lofi/")
+        assert store.track_path(track).is_file()
+
+        # Move to root folder
+        moved = asyncio.run(store.update_track(track.id, folder="", title="Renamed Beats"))
+        assert moved.folder == ""
+        assert "/" not in moved.filename
+        assert moved.title == "Renamed Beats"
+        assert store.track_path(moved).is_file()
+        assert not (cfg.audio_dir / track.filename).exists()
+
+        folders = asyncio.run(store.list_folders())
+        paths = [f["path"] for f in folders]
+        assert "" in paths
+        assert "chill" in paths
+        assert "chill/lofi" in paths
+    finally:
+        store.close()
+
+
+def test_v1_to_v2_database_migration(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE tracks (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            artist TEXT NOT NULL DEFAULT '',
+            album TEXT NOT NULL DEFAULT '',
+            filename TEXT NOT NULL UNIQUE,
+            original_filename TEXT NOT NULL,
+            mime_type TEXT NOT NULL DEFAULT '',
+            duration_sec REAL NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO tracks VALUES (
+            't1', 'Legacy Song', '', '', 'legacy.wav', 'legacy.wav',
+            'audio/wav', 10.0, 1024, '2026-01-01T00:00:00+00:00'
+        );
+        PRAGMA user_version = 1;
+        """
+    )
+    conn.close()
+
+    db = Database(db_path)
+    db.open()
+    try:
+        track = db.get_track("t1")
+        assert track is not None
+        assert track.folder == ""
+        assert track.title == "Legacy Song"
+    finally:
+        db.close()
 
 
 def test_playlists_crud_and_position_compaction(tmp_path: Path) -> None:

@@ -4,6 +4,8 @@
   const state = {
     player: null,
     tracks: [],
+    folders: [{ path: "", track_count: 0 }],
+    selectedFolder: null, // null = All folders, "" = Root only, "sub/dir" = specific folder
     playlists: [],
     isScrubbing: false,
     serverOffsetSec: 0,
@@ -28,6 +30,11 @@
     btnMute: document.getElementById("btn-mute"),
     volumeSlider: document.getElementById("volume-slider"),
     volumeLabel: document.getElementById("volume-label"),
+    btnRescan: document.getElementById("btn-rescan"),
+    folderChips: document.getElementById("folder-chips"),
+    createFolderForm: document.getElementById("create-folder-form"),
+    newFolderPath: document.getElementById("new-folder-path"),
+    uploadFolderSelect: document.getElementById("upload-folder-select"),
     dropzone: document.getElementById("dropzone"),
     fileInput: document.getElementById("file-input"),
     uploadStatus: document.getElementById("upload-status"),
@@ -36,6 +43,7 @@
     priorityQueueSection: document.getElementById("priority-queue-section"),
     priorityQueueList: document.getElementById("priority-queue-list"),
     normalQueueList: document.getElementById("normal-queue-list"),
+    btnShuffleQueue: document.getElementById("btn-shuffle-queue"),
     btnClearNormal: document.getElementById("btn-clear-normal"),
     btnClearPriority: document.getElementById("btn-clear-priority"),
     createPlaylistForm: document.getElementById("create-playlist-form"),
@@ -175,19 +183,75 @@
     }
   }
 
+  function renderFolders() {
+    els.folderChips.innerHTML = "";
+    const totalCount = state.tracks.length;
+
+    const allChip = document.createElement("button");
+    allChip.type = "button";
+    allChip.className = `chip${state.selectedFolder === null ? " active" : ""}`;
+    allChip.textContent = `All (${totalCount})`;
+    allChip.onclick = () => {
+      state.selectedFolder = null;
+      renderFolders();
+      renderTracks();
+    };
+    els.folderChips.appendChild(allChip);
+
+    const prevUploadVal = els.uploadFolderSelect.value;
+    els.uploadFolderSelect.innerHTML = "";
+
+    for (const f of state.folders) {
+      const label = f.path ? `/${f.path}` : "/ (Root)";
+
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = `chip${state.selectedFolder === f.path ? " active" : ""}`;
+      chip.textContent = `${label} (${f.track_count})`;
+      chip.onclick = () => {
+        state.selectedFolder = f.path;
+        els.uploadFolderSelect.value = f.path;
+        renderFolders();
+        renderTracks();
+      };
+      els.folderChips.appendChild(chip);
+
+      const opt = document.createElement("option");
+      opt.value = f.path;
+      opt.textContent = label;
+      els.uploadFolderSelect.appendChild(opt);
+    }
+
+    if (state.selectedFolder !== null) {
+      els.uploadFolderSelect.value = state.selectedFolder;
+    } else if (state.folders.some((f) => f.path === prevUploadVal)) {
+      els.uploadFolderSelect.value = prevUploadVal;
+    } else {
+      els.uploadFolderSelect.value = "";
+    }
+  }
+
   function renderTracks() {
-    els.trackCount.textContent = `${state.tracks.length} track${state.tracks.length === 1 ? "" : "s"}`;
+    const visibleTracks =
+      state.selectedFolder === null
+        ? state.tracks
+        : state.tracks.filter((t) => (t.folder || "") === state.selectedFolder);
+
+    els.trackCount.textContent = `${visibleTracks.length} track${visibleTracks.length === 1 ? "" : "s"}`;
     els.trackList.innerHTML = "";
 
-    if (!state.tracks.length) {
+    if (!visibleTracks.length) {
       const li = document.createElement("li");
       li.className = "muted small";
-      li.textContent = "No audio files uploaded yet.";
+      li.textContent =
+        state.selectedFolder === null
+          ? "No audio files uploaded yet."
+          : "No audio files in this folder.";
       els.trackList.appendChild(li);
       return;
     }
 
-    for (const track of state.tracks) {
+    for (const track of visibleTracks) {
       const li = document.createElement("li");
       li.className = "item-row";
 
@@ -196,6 +260,12 @@
       const title = document.createElement("div");
       title.className = "item-title";
       title.textContent = track.title;
+      if (track.folder) {
+        const tag = document.createElement("span");
+        tag.className = "folder-tag";
+        tag.textContent = `/${track.folder}`;
+        title.appendChild(tag);
+      }
       const sub = document.createElement("div");
       sub.className = "item-sub";
       const sizeMb = (track.size_bytes / (1024 * 1024)).toFixed(1);
@@ -224,6 +294,34 @@
       btnPriority.onclick = () => postJson("/api/queue/priority", { track_id: track.id });
 
       actions.append(btnPlay, btnQueue, btnPriority);
+
+      if (state.folders.length > 1) {
+        const moveSelect = document.createElement("select");
+        moveSelect.ariaLabel = "Move track to folder";
+        const movePlaceholder = document.createElement("option");
+        movePlaceholder.value = "__none__";
+        movePlaceholder.textContent = "Move...";
+        moveSelect.appendChild(movePlaceholder);
+        for (const f of state.folders) {
+          if (f.path === (track.folder || "")) continue;
+          const opt = document.createElement("option");
+          opt.value = f.path;
+          opt.textContent = f.path ? `/${f.path}` : "/ (Root)";
+          moveSelect.appendChild(opt);
+        }
+        moveSelect.onchange = async () => {
+          const dest = moveSelect.value;
+          moveSelect.value = "__none__";
+          if (dest === "__none__") return;
+          await api(`/api/tracks/${track.id}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ folder: dest }),
+          });
+          showToast(`Moved "${track.title}" to ${dest ? "/" + dest : "Root"}`);
+        };
+        actions.appendChild(moveSelect);
+      }
 
       if (state.playlists.length) {
         const select = document.createElement("select");
@@ -288,19 +386,25 @@
       const btnPlay = document.createElement("button");
       btnPlay.className = "btn btn-sm btn-primary";
       btnPlay.textContent = "Play";
-      btnPlay.onclick = () => postJson(`/api/playlists/${pl.id}/play`, { replace: true });
+      btnPlay.onclick = () => postJson(`/api/playlists/${pl.id}/play`, { replace: true, shuffle: false });
+
+      const btnShuffle = document.createElement("button");
+      btnShuffle.className = "btn btn-sm";
+      btnShuffle.textContent = "Shuffle";
+      btnShuffle.title = "Play this playlist in randomized order";
+      btnShuffle.onclick = () => postJson(`/api/playlists/${pl.id}/play`, { replace: true, shuffle: true });
 
       const btnEnq = document.createElement("button");
       btnEnq.className = "btn btn-sm";
       btnEnq.textContent = "+ Queue";
-      btnEnq.onclick = () => postJson(`/api/playlists/${pl.id}/play`, { replace: false });
+      btnEnq.onclick = () => postJson(`/api/playlists/${pl.id}/play`, { replace: false, shuffle: false });
 
       const btnDel = document.createElement("button");
       btnDel.className = "btn btn-sm btn-danger-outline";
       btnDel.textContent = "Del";
       btnDel.onclick = () => api(`/api/playlists/${pl.id}`, { method: "DELETE" });
 
-      btns.append(btnPlay, btnEnq, btnDel);
+      btns.append(btnPlay, btnShuffle, btnEnq, btnDel);
       header.append(title, btns);
       li.appendChild(header);
 
@@ -340,8 +444,19 @@
   // ------------------------------------------------------------------
 
   async function refreshTracks() {
-    const data = await api("/api/tracks");
-    state.tracks = data.tracks || [];
+    const [tracksData, foldersData] = await Promise.all([
+      api("/api/tracks"),
+      api("/api/folders"),
+    ]);
+    state.tracks = tracksData.tracks || [];
+    state.folders = foldersData.folders || [{ path: "", track_count: state.tracks.length }];
+    if (
+      state.selectedFolder !== null &&
+      !state.folders.some((f) => f.path === state.selectedFolder)
+    ) {
+      state.selectedFolder = null;
+    }
+    renderFolders();
     renderTracks();
   }
 
@@ -389,6 +504,7 @@
 
   async function uploadFiles(files) {
     if (!files || !files.length) return;
+    const targetFolder = els.uploadFolderSelect.value || "";
     let uploaded = 0;
     for (const file of files) {
       els.uploadStatus.textContent = `Uploading ${file.name}...`;
@@ -397,6 +513,7 @@
           method: "POST",
           headers: {
             "X-Filename": encodeURIComponent(file.name),
+            "X-Folder": encodeURIComponent(targetFolder),
             "Content-Type": file.type || "application/octet-stream",
           },
           body: file,
@@ -408,7 +525,11 @@
       }
     }
     els.uploadStatus.textContent = `Uploaded ${uploaded} file${uploaded === 1 ? "" : "s"}.`;
-    showToast(`Uploaded ${uploaded} audio file${uploaded === 1 ? "" : "s"}`);
+    showToast(
+      `Uploaded ${uploaded} audio file${uploaded === 1 ? "" : "s"} to ${
+        targetFolder ? "/" + targetFolder : "Root"
+      }`
+    );
     await refreshTracks();
   }
 
@@ -419,8 +540,31 @@
   els.btnToggle.onclick = () => postJson("/api/playback/toggle");
   els.btnSkip.onclick = () => postJson("/api/playback/skip");
   els.btnStop.onclick = () => postJson("/api/playback/stop");
+  els.btnShuffleQueue.onclick = async () => {
+    await postJson("/api/queue/shuffle");
+    showToast("Shuffled upcoming queue");
+  };
   els.btnClearNormal.onclick = () => api("/api/queue?tier=normal", { method: "DELETE" });
   els.btnClearPriority.onclick = () => api("/api/queue?tier=priority", { method: "DELETE" });
+
+  els.btnRescan.onclick = async () => {
+    const report = await postJson("/api/library/scan");
+    showToast(
+      `Rescan complete: +${report.imported_tracks} added, -${report.removed_stale_db_rows} removed`
+    );
+    await refreshTracks();
+  };
+
+  els.createFolderForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const path = els.newFolderPath.value.trim();
+    if (!path) return;
+    const created = await postJson("/api/folders", { path });
+    els.newFolderPath.value = "";
+    state.selectedFolder = created.path;
+    showToast(`Created folder /${created.path}`);
+    await refreshTracks();
+  };
 
   els.btnMute.onclick = () => {
     const muted = !(state.player && state.player.muted);

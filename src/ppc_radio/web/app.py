@@ -259,11 +259,49 @@ async def queue_clear(request: Request) -> JSONResponse:
     return JSONResponse(snap.to_dict())
 
 
-# --- Tracks & Streaming Uploads ---
+async def queue_shuffle(request: Request) -> JSONResponse:
+    snap = await _ctx(request).controller.shuffle_queue()
+    return JSONResponse(snap.to_dict())
+
+
+# --- Folders, Library Scan, Tracks & Streaming Uploads ---
+
+
+async def list_folders(request: Request) -> JSONResponse:
+    folders = await _ctx(request).media_store.list_folders()
+    return JSONResponse({"folders": folders})
+
+
+async def create_folder(request: Request) -> JSONResponse:
+    ctx = _ctx(request)
+    try:
+        data = await _read_json(request)
+        folder = await ctx.media_store.create_folder(str(data.get("path", "")))
+    except ValueError as exc:
+        return _error_response(str(exc), 400)
+
+    ctx.event_bus.publish("library", {"action": "folder_created", "folder": folder})
+    return JSONResponse({"path": folder}, status_code=201)
+
+
+async def scan_library(request: Request) -> JSONResponse:
+    ctx = _ctx(request)
+    report = await ctx.media_store.scan_library()
+    for removed_id in report.removed_track_ids:
+        await ctx.controller.handle_track_deleted(removed_id)
+    if report.imported_tracks or report.removed_stale_db_rows:
+        ctx.event_bus.publish("library", {"action": "scanned", "report": report.to_dict()})
+    if report.removed_stale_db_rows:
+        ctx.event_bus.publish("playlists", {"action": "updated"})
+    return JSONResponse(report.to_dict())
 
 
 async def list_tracks(request: Request) -> JSONResponse:
-    tracks = await _ctx(request).media_store.list_tracks()
+    folder = request.query_params.get("folder")
+    try:
+        tracks = await _ctx(request).media_store.list_tracks(folder=folder)
+    except ValueError as exc:
+        return _error_response(str(exc), 400)
     return JSONResponse({"tracks": [t.to_dict() for t in tracks]})
 
 
@@ -277,20 +315,44 @@ async def upload_track(request: Request) -> JSONResponse:
     original_filename = unquote(raw_name)
     raw_title = request.headers.get("x-title") or request.query_params.get("title")
     title_override = unquote(raw_title) if raw_title else None
+    raw_folder = request.headers.get("x-folder") or request.query_params.get("folder") or ""
+    folder = unquote(raw_folder)
 
     try:
         track = await ctx.media_store.ingest_stream(
             _chunked_request_stream(request),
             original_filename=original_filename,
             title_override=title_override,
+            folder=folder,
         )
     except UploadTooLargeError as exc:
         return _error_response(str(exc), 413)
-    except InvalidAudioError as exc:
+    except (InvalidAudioError, ValueError) as exc:
         return _error_response(str(exc), 400)
 
     ctx.event_bus.publish("library", {"action": "added", "track": track.to_dict()})
     return JSONResponse(track.to_dict(), status_code=201)
+
+
+async def update_track(request: Request) -> JSONResponse:
+    ctx = _ctx(request)
+    track_id = request.path_params["track_id"]
+    try:
+        data = await _read_json(request)
+        if "folder" not in data and "title" not in data:
+            return _error_response("Provide 'folder' and/or 'title'.", 400)
+        folder = str(data["folder"]) if "folder" in data else None
+        title = str(data["title"]) if "title" in data else None
+        track = await ctx.media_store.update_track(track_id, folder=folder, title=title)
+    except NotFoundError as exc:
+        return _error_response(str(exc), 404)
+    except ValueError as exc:
+        return _error_response(str(exc), 400)
+
+    await ctx.controller.handle_track_updated(track)
+    ctx.event_bus.publish("library", {"action": "updated", "track": track.to_dict()})
+    ctx.event_bus.publish("playlists", {"action": "updated"})
+    return JSONResponse(track.to_dict())
 
 
 async def delete_track(request: Request) -> JSONResponse:
@@ -405,7 +467,10 @@ async def play_playlist(request: Request) -> JSONResponse:
     try:
         data = await _read_json(request)
         replace = bool(data.get("replace", True))
-        snap = await ctx.controller.enqueue_playlist(playlist_id, replace=replace)
+        shuffle = bool(data.get("shuffle", False))
+        snap = await ctx.controller.enqueue_playlist(
+            playlist_id, replace=replace, shuffle=shuffle
+        )
         return JSONResponse(snap.to_dict())
     except NotFoundError as exc:
         return _error_response(str(exc), 404)
@@ -451,11 +516,16 @@ def create_app(ctx: AppContext) -> Starlette:
         # Queue & Priority
         Route("/api/queue", queue_add, methods=["POST"]),
         Route("/api/queue", queue_clear, methods=["DELETE"]),
+        Route("/api/queue/shuffle", queue_shuffle, methods=["POST"]),
         Route("/api/queue/priority", queue_add_priority, methods=["POST"]),
         Route("/api/queue/{uid}", queue_remove_item, methods=["DELETE"]),
-        # Tracks
+        # Folders, Library Scan & Tracks
+        Route("/api/folders", list_folders, methods=["GET"]),
+        Route("/api/folders", create_folder, methods=["POST"]),
+        Route("/api/library/scan", scan_library, methods=["POST"]),
         Route("/api/tracks", list_tracks, methods=["GET"]),
         Route("/api/tracks/upload", upload_track, methods=["POST"]),
+        Route("/api/tracks/{track_id}", update_track, methods=["PATCH"]),
         Route("/api/tracks/{track_id}", delete_track, methods=["DELETE"]),
         # Playlists
         Route("/api/playlists", list_playlists, methods=["GET"]),
