@@ -1,0 +1,4 @@
+# Pure-Python runtime dependencies (safe for ARMv6 Pi Zero W + Python 3.13)
+starlette>=0.41,<1.0
+uvicorn>=0.32,<1.0
+mutagen>=1.47,<2.0

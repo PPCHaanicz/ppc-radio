@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PPC Radio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>PPC Radio</h1>
+      <span id="conn-badge" class="badge badge-muted">Connecting...</span>
+    </div>
+    <div id="toast" class="toast" aria-live="polite"></div>
+  </header>
+
+  <main class="container">
+    <!-- Now Playing -->
+    <section class="card now-playing" id="now-playing-card">
+      <div class="np-header">
+        <div>
+          <div class="np-badges">
+            <span id="status-badge" class="badge">STOPPED</span>
+            <span id="tier-badge" class="badge badge-priority hidden">PRIORITY INTERRUPT</span>
+          </div>
+          <h2 id="np-title">Nothing Playing</h2>
+          <p id="np-artist" class="muted">Upload or select a track to begin playback.</p>
+        </div>
+        <div class="transport">
+          <button id="btn-toggle" class="btn btn-primary" title="Play / Pause">Play</button>
+          <button id="btn-skip" class="btn" title="Skip current track">Skip</button>
+          <button id="btn-stop" class="btn btn-danger-outline" title="Stop playback">Stop</button>
+        </div>
+      </div>
+
+      <div id="interrupted-banner" class="interrupted-banner hidden">
+        Interrupted normal track will resume automatically after priority queue finishes:
+        <strong id="interrupted-title"></strong>
+      </div>
+
+      <div class="scrub-row">
+        <span id="time-current" class="mono">0:00</span>
+        <input id="scrub-slider" type="range" min="0" max="100" step="0.1" value="0" disabled />
+        <span id="time-duration" class="mono">0:00</span>
+      </div>
+
+      <div class="volume-row">
+        <button id="btn-mute" class="btn btn-sm">Mute</button>
+        <input id="volume-slider" type="range" min="0" max="100" step="1" value="70" />
+        <span id="volume-label" class="mono">70%</span>
+      </div>
+    </section>
+
+    <div class="grid">
+      <!-- Left: Library & Upload -->
+      <section class="card">
+        <div class="section-header">
+          <h2>Library</h2>
+          <span id="track-count" class="muted">0 tracks</span>
+        </div>
+
+        <div id="dropzone" class="dropzone">
+          <p>Drop audio files here or <label class="file-link" for="file-input">browse</label></p>
+          <input id="file-input" type="file" accept="audio/*" multiple hidden />
+          <p id="upload-status" class="muted small">Streams directly to disk (MP3, FLAC, WAV, OGG, Opus, M4A)</p>
+        </div>
+
+        <ul id="track-list" class="item-list"></ul>
+      </section>
+
+      <!-- Right: Queues & Playlists -->
+      <div class="stack">
+        <section class="card">
+          <div class="section-header">
+            <h2>Queue</h2>
+            <div class="btn-group">
+              <button id="btn-clear-normal" class="btn btn-sm">Clear Normal</button>
+              <button id="btn-clear-priority" class="btn btn-sm btn-priority-outline">Clear Priority</button>
+            </div>
+          </div>
+
+          <div id="priority-queue-section" class="queue-block hidden">
+            <h3 class="subhead priority-text">Priority Queue (Next Up)</h3>
+            <ul id="priority-queue-list" class="item-list"></ul>
+          </div>
+
+          <div class="queue-block">
+            <h3 class="subhead">Up Next</h3>
+            <ul id="normal-queue-list" class="item-list"></ul>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="section-header">
+            <h2>Playlists</h2>
+          </div>
+
+          <form id="create-playlist-form" class="inline-form">
+            <input id="new-playlist-name" type="text" placeholder="New playlist name..." required />
+            <button type="submit" class="btn btn-primary btn-sm">Create</button>
+          </form>
+
+          <ul id="playlist-list" class="item-list"></ul>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ppc-radio"
+version = "0.1.0"
+description = "Crash-resilient, low-power LAN audio player with playlists, queueing, and priority interrupts."
+requires-python = ">=3.13"
+dependencies = [
+    "starlette>=0.41,<1.0",
+    "uvicorn>=0.32,<1.0",
+    "mutagen>=1.47,<2.0",
+]
+
+[project.optional-dependencies]
+pi = [
+    "lgpio>=0.2",
+]
+dev = [
+    "pytest>=8.0",
+    "httpx>=0.27",
+]
+
+[project.scripts]
+ppc-radio = "ppc_radio.main:cli"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+ppc_radio = ["web/static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

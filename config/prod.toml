@@ -1,0 +1,26 @@
+[server]
+host = "0.0.0.0"
+port = 8000
+
+[storage]
+data_dir = "/data"
+max_upload_mb = 200
+
+[audio]
+backend = "mpv"
+mpv_binary = "mpv"
+ipc_socket = "/run/ppc-radio/mpv.sock"
+ao = "alsa"
+audio_device = "alsa/default"
+volume_max = 100
+default_volume = 70
+priority_min_volume = 65
+
+[hardware]
+power_controller = "pi_amp"
+idle_standby_seconds = 30.0
+amp_standby_gpio_pin = 25
+
+[playback]
+sync_interval_seconds = 5.0
+volume_persist_debounce_seconds = 2.0
