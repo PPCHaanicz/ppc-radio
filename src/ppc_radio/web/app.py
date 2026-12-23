@@ -23,7 +23,11 @@ from ppc_radio.config import AppConfig
 from ppc_radio.domain.controller import PlaybackController
 from ppc_radio.domain.events import EventBus
 from ppc_radio.hardware.base import PowerController
-from ppc_radio.storage.db import DuplicatePlaylistError, NotFoundError
+from ppc_radio.storage.db import (
+    DuplicatePlaylistError,
+    NotFoundError,
+    PermanentPlaylistError,
+)
 from ppc_radio.storage.files import (
     STREAM_CHUNK_SIZE,
     InvalidAudioError,
@@ -368,7 +372,31 @@ async def delete_track(request: Request) -> JSONResponse:
     return JSONResponse({"deleted": deleted.to_dict()})
 
 
-# --- Playlists ---
+# --- Radio Channels & Playlists ---
+
+
+async def list_channels(request: Request) -> JSONResponse:
+    ctx = _ctx(request)
+    channels = await ctx.media_store.list_channels()
+    snap = await ctx.controller.get_snapshot()
+    return JSONResponse(
+        {
+            "active_channel": snap.active_channel,
+            "channels": [c.to_dict() for c in channels],
+        }
+    )
+
+
+async def select_channel(request: Request) -> JSONResponse:
+    ctx = _ctx(request)
+    slot = int(request.path_params["slot"])
+    try:
+        snap = await ctx.controller.switch_channel(slot)
+        return JSONResponse(snap.to_dict())
+    except NotFoundError as exc:
+        return _error_response(str(exc), 404)
+    except ValueError as exc:
+        return _error_response(str(exc), 400)
 
 
 async def list_playlists(request: Request) -> JSONResponse:
@@ -421,11 +449,25 @@ async def rename_playlist(request: Request) -> JSONResponse:
 async def delete_playlist(request: Request) -> JSONResponse:
     ctx = _ctx(request)
     playlist_id = request.path_params["playlist_id"]
-    deleted = await ctx.media_store.delete_playlist(playlist_id)
+    try:
+        deleted = await ctx.media_store.delete_playlist(playlist_id)
+    except PermanentPlaylistError as exc:
+        return _error_response(str(exc), 403)
     if not deleted:
         return _error_response(f"Playlist not found: {playlist_id}", 404)
     ctx.event_bus.publish("playlists", {"action": "deleted", "playlist_id": playlist_id})
     return JSONResponse({"deleted": playlist_id})
+
+
+async def clear_playlist_tracks(request: Request) -> JSONResponse:
+    ctx = _ctx(request)
+    playlist_id = request.path_params["playlist_id"]
+    try:
+        playlist = await ctx.media_store.clear_playlist_tracks(playlist_id)
+    except NotFoundError as exc:
+        return _error_response(str(exc), 404)
+    ctx.event_bus.publish("playlists", {"action": "updated", "playlist": playlist.to_dict()})
+    return JSONResponse(playlist.to_dict())
 
 
 async def add_playlist_track(request: Request) -> JSONResponse:
@@ -444,6 +486,28 @@ async def add_playlist_track(request: Request) -> JSONResponse:
 
     ctx.event_bus.publish("playlists", {"action": "updated", "playlist": playlist.to_dict()})
     return JSONResponse(playlist.to_dict())
+
+
+async def add_playlist_folder(request: Request) -> JSONResponse:
+    ctx = _ctx(request)
+    playlist_id = request.path_params["playlist_id"]
+    try:
+        data = await _read_json(request)
+        if "folder" not in data:
+            return _error_response("Missing required field: folder", 400)
+        folder = str(data["folder"])
+        recursive = bool(data.get("recursive", True))
+        playlist, added_count = await ctx.media_store.add_folder_to_playlist(
+            playlist_id, folder, recursive=recursive
+        )
+    except NotFoundError as exc:
+        return _error_response(str(exc), 404)
+    except ValueError as exc:
+        return _error_response(str(exc), 400)
+
+    if added_count > 0:
+        ctx.event_bus.publish("playlists", {"action": "updated", "playlist": playlist.to_dict()})
+    return JSONResponse({"playlist": playlist.to_dict(), "added_count": added_count})
 
 
 async def remove_playlist_track(request: Request) -> JSONResponse:
@@ -527,13 +591,17 @@ def create_app(ctx: AppContext) -> Starlette:
         Route("/api/tracks/upload", upload_track, methods=["POST"]),
         Route("/api/tracks/{track_id}", update_track, methods=["PATCH"]),
         Route("/api/tracks/{track_id}", delete_track, methods=["DELETE"]),
-        # Playlists
+        # Radio Channels & Playlists
+        Route("/api/channels", list_channels, methods=["GET"]),
+        Route("/api/channels/{slot:int}/select", select_channel, methods=["POST"]),
         Route("/api/playlists", list_playlists, methods=["GET"]),
         Route("/api/playlists", create_playlist, methods=["POST"]),
         Route("/api/playlists/{playlist_id}", get_playlist, methods=["GET"]),
         Route("/api/playlists/{playlist_id}", rename_playlist, methods=["PATCH"]),
         Route("/api/playlists/{playlist_id}", delete_playlist, methods=["DELETE"]),
         Route("/api/playlists/{playlist_id}/tracks", add_playlist_track, methods=["POST"]),
+        Route("/api/playlists/{playlist_id}/tracks", clear_playlist_tracks, methods=["DELETE"]),
+        Route("/api/playlists/{playlist_id}/folders", add_playlist_folder, methods=["POST"]),
         Route(
             "/api/playlists/{playlist_id}/tracks/{position:int}",
             remove_playlist_track,

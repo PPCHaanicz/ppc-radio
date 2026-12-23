@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
   <title>PPC Radio</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
@@ -12,115 +13,156 @@
       <h1>PPC Radio</h1>
       <span id="conn-badge" class="badge badge-muted">Connecting...</span>
     </div>
-    <div id="toast" class="toast" aria-live="polite"></div>
   </header>
 
-  <main class="container">
-    <!-- Now Playing -->
-    <section class="card now-playing" id="now-playing-card">
-      <div class="np-header">
-        <div>
-          <div class="np-badges">
-            <span id="status-badge" class="badge">STOPPED</span>
-            <span id="tier-badge" class="badge badge-priority hidden">PRIORITY INTERRUPT</span>
-          </div>
-          <h2 id="np-title">Nothing Playing</h2>
-          <p id="np-artist" class="muted">Upload or select a track to begin playback.</p>
-        </div>
-        <div class="transport">
-          <button id="btn-toggle" class="btn btn-primary" title="Play / Pause">Play</button>
-          <button id="btn-skip" class="btn" title="Skip current track">Skip</button>
-          <button id="btn-stop" class="btn btn-danger-outline" title="Stop playback">Stop</button>
-        </div>
-      </div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-      <div id="interrupted-banner" class="interrupted-banner hidden">
-        Interrupted normal track will resume automatically after priority queue finishes:
-        <strong id="interrupted-title"></strong>
+  <main class="container">
+    <!-- 3 Permanent Radio Channel Presets (mirrors future Pi GPIO buttons) -->
+    <section class="tuner-bar" aria-label="Radio channels">
+      <div id="channel-buttons" class="channel-grid"></div>
+    </section>
+
+    <!-- Now Playing Deck -->
+    <section class="card now-playing" id="now-playing-card">
+      <div class="np-top">
+        <div class="np-badges">
+          <span id="status-badge" class="badge">STOPPED</span>
+          <span id="channel-badge" class="badge badge-channel hidden"></span>
+          <span id="tier-badge" class="badge badge-priority hidden">PRIORITY INTERRUPT</span>
+        </div>
+        <h2 id="np-title" class="np-title">Radio Off</h2>
+        <p id="np-artist" class="muted np-artist">Select a channel or track to begin.</p>
       </div>
 
       <div class="scrub-row">
         <span id="time-current" class="mono">0:00</span>
-        <input id="scrub-slider" type="range" min="0" max="100" step="0.1" value="0" disabled />
+        <input id="scrub-slider" type="range" min="0" max="100" step="0.1" value="0" disabled aria-label="Playback position" />
         <span id="time-duration" class="mono">0:00</span>
       </div>
 
+      <div class="transport">
+        <button id="btn-toggle" type="button" class="btn btn-primary btn-lg">Play</button>
+        <button id="btn-skip" type="button" class="btn btn-lg">Skip</button>
+        <button id="btn-stop" type="button" class="btn btn-danger-outline btn-lg">Stop</button>
+      </div>
+
       <div class="volume-row">
-        <button id="btn-mute" class="btn btn-sm">Mute</button>
-        <input id="volume-slider" type="range" min="0" max="100" step="1" value="70" />
+        <button id="btn-mute" type="button" class="btn btn-sm">Mute</button>
+        <input id="volume-slider" type="range" min="0" max="100" step="1" value="70" aria-label="Volume" />
         <span id="volume-label" class="mono">70%</span>
       </div>
     </section>
 
-    <div class="grid">
-      <!-- Left: Library & Upload -->
-      <section class="card">
+    <!-- Desktop / Tablet Segmented Nav (mirrors bottom nav on mobile) -->
+    <nav class="tab-nav" aria-label="Sections">
+      <button type="button" class="tab-btn active" data-tab="channels">
+        <span>Channels</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="queue">
+        <span>Queue</span>
+        <span id="queue-tab-count" class="tab-pill hidden">0</span>
+      </button>
+      <button type="button" class="tab-btn" data-tab="library">
+        <span>Library</span>
+      </button>
+    </nav>
+
+    <!-- TAB 1: Channels & Playlists -->
+    <section id="panel-channels" class="tab-panel active">
+      <div class="card">
         <div class="section-header">
-          <h2>Library</h2>
+          <h2>Radio Channels</h2>
+          <span class="muted small">Permanent presets (shuffle on tune)</span>
+        </div>
+        <ul id="channel-playlist-list" class="item-list"></ul>
+      </div>
+
+      <div class="card">
+        <div class="section-header">
+          <h2>Custom Playlists</h2>
+        </div>
+        <form id="create-playlist-form" class="inline-form">
+          <input id="new-playlist-name" type="text" placeholder="New playlist name..." required />
+          <button type="submit" class="btn btn-primary">Create</button>
+        </form>
+        <ul id="custom-playlist-list" class="item-list"></ul>
+      </div>
+    </section>
+
+    <!-- TAB 2: Queue -->
+    <section id="panel-queue" class="tab-panel">
+      <div class="card">
+        <div class="section-header">
+          <h2>Up Next</h2>
           <div class="btn-group">
-            <span id="track-count" class="muted">0 tracks</span>
-            <button id="btn-rescan" class="btn btn-sm" title="Scan audio directory for manually added or removed files">Rescan</button>
+            <button id="btn-shuffle-queue" type="button" class="btn btn-sm">Shuffle</button>
+            <button id="btn-clear-normal" type="button" class="btn btn-sm">Clear</button>
+            <button id="btn-clear-priority" type="button" class="btn btn-sm btn-priority-outline hidden">Clear Alerts</button>
           </div>
         </div>
 
-        <div class="folder-toolbar">
-          <div id="folder-chips" class="folder-chips"></div>
-          <form id="create-folder-form" class="inline-form compact-form">
-            <input id="new-folder-path" type="text" placeholder="New subfolder (e.g. ambient/rain)..." required />
-            <button type="submit" class="btn btn-sm">+ Folder</button>
-          </form>
+        <div id="priority-queue-section" class="queue-block hidden">
+          <h3 class="subhead priority-text">Priority Interrupt Queue</h3>
+          <ul id="priority-queue-list" class="item-list"></ul>
         </div>
 
-        <div id="dropzone" class="dropzone">
-          <div class="upload-target-row">
-            <label for="upload-folder-select" class="muted small">Upload into:</label>
-            <select id="upload-folder-select" aria-label="Target upload folder"></select>
+        <div class="queue-block">
+          <ul id="normal-queue-list" class="item-list"></ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: Library -->
+    <section id="panel-library" class="tab-panel">
+      <div class="card">
+        <div class="section-header">
+          <div>
+            <h2>Library</h2>
+            <span id="track-count" class="muted small">0 tracks</span>
           </div>
-          <p>Drop audio files here or <label class="file-link" for="file-input">browse</label></p>
-          <input id="file-input" type="file" accept="audio/*" multiple hidden />
-          <p id="upload-status" class="muted small">Streams directly to disk (MP3, FLAC, WAV, OGG, Opus, M4A)</p>
+          <button id="btn-rescan" type="button" class="btn btn-sm">Rescan Disk</button>
         </div>
 
-        <ul id="track-list" class="item-list"></ul>
-      </section>
+        <!-- Horizontal scrollable folder chips -->
+        <div id="folder-chips" class="folder-chips" aria-label="Filter by folder"></div>
 
-      <!-- Right: Queues & Playlists -->
-      <div class="stack">
-        <section class="card">
-          <div class="section-header">
-            <h2>Queue</h2>
-            <div class="btn-group">
-              <button id="btn-shuffle-queue" class="btn btn-sm" title="Shuffle upcoming normal queue">Shuffle</button>
-              <button id="btn-clear-normal" class="btn btn-sm">Clear Normal</button>
-              <button id="btn-clear-priority" class="btn btn-sm btn-priority-outline">Clear Priority</button>
+        <!-- Quick add whole selected folder to any channel/playlist -->
+        <div id="folder-bulk-bar" class="bulk-bar hidden">
+          <span id="folder-bulk-label" class="small"></span>
+          <div class="inline-form compact-form">
+            <select id="folder-bulk-playlist" aria-label="Target playlist for folder"></select>
+            <button id="btn-folder-bulk-add" type="button" class="btn btn-primary btn-sm">Add All</button>
+          </div>
+        </div>
+
+        <!-- Collapsible Upload & New Folder tools so track list stays front and center on phones -->
+        <details class="tools-drawer" id="upload-drawer">
+          <summary class="drawer-summary">Upload Audio &amp; Folders</summary>
+          <div class="drawer-body">
+            <form id="create-folder-form" class="inline-form compact-form">
+              <input id="new-folder-path" type="text" placeholder="New subfolder (e.g. ambient/rain)..." required />
+              <button type="submit" class="btn btn-sm">+ Folder</button>
+            </form>
+
+            <div id="dropzone" class="dropzone">
+              <div class="upload-target-row">
+                <label for="upload-folder-select" class="muted small">Upload into:</label>
+                <select id="upload-folder-select" aria-label="Target upload folder"></select>
+              </div>
+              <p>
+                <label class="btn btn-primary btn-sm file-btn" for="file-input">Choose Audio Files</label>
+                <span class="muted small drop-hint">or drop files here</span>
+              </p>
+              <input id="file-input" type="file" accept="audio/*" multiple hidden />
+              <p id="upload-status" class="muted small">Streams directly to disk (MP3, FLAC, WAV, OGG, Opus, M4A)</p>
             </div>
           </div>
+        </details>
 
-          <div id="priority-queue-section" class="queue-block hidden">
-            <h3 class="subhead priority-text">Priority Queue (Next Up)</h3>
-            <ul id="priority-queue-list" class="item-list"></ul>
-          </div>
-
-          <div class="queue-block">
-            <h3 class="subhead">Up Next</h3>
-            <ul id="normal-queue-list" class="item-list"></ul>
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="section-header">
-            <h2>Playlists</h2>
-          </div>
-
-          <form id="create-playlist-form" class="inline-form">
-            <input id="new-playlist-name" type="text" placeholder="New playlist name..." required />
-            <button type="submit" class="btn btn-primary btn-sm">Create</button>
-          </form>
-
-          <ul id="playlist-list" class="item-list"></ul>
-        </section>
+        <ul id="track-list" class="item-list"></ul>
       </div>
-    </div>
+    </section>
   </main>
 
   <script src="/static/app.js"></script>

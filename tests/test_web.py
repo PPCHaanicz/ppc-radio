@@ -36,6 +36,14 @@ def test_web_upload_playback_priority_and_playlists(app_config: AppConfig) -> No
         assert r2.status_code == 201
         t2 = r2.json()
 
+        r3 = client.post(
+            "/api/tracks/upload",
+            content=make_wav_bytes(25.0),
+            headers={"X-Filename": "track_two.wav", "X-Title": "Track Two"},
+        )
+        assert r3.status_code == 201
+        t3 = r3.json()
+
         # Invalid upload returns 400
         bad = client.post(
             "/api/tracks/upload",
@@ -44,9 +52,10 @@ def test_web_upload_playback_priority_and_playlists(app_config: AppConfig) -> No
         )
         assert bad.status_code == 400
 
-        # Create playlist, add track, play playlist
+        # Create playlist, add two tracks, play playlist
         pl = client.post("/api/playlists", json={"name": "Daily"}).json()
         client.post(f"/api/playlists/{pl['id']}/tracks", json={"track_id": t1["id"]})
+        client.post(f"/api/playlists/{pl['id']}/tracks", json={"track_id": t3["id"]})
         snap = client.post(f"/api/playlists/{pl['id']}/play", json={"replace": True}).json()
         assert snap["status"] == "playing"
         assert snap["track_id"] == t1["id"]
@@ -57,23 +66,69 @@ def test_web_upload_playback_priority_and_playlists(app_config: AppConfig) -> No
         snap = client.post("/api/playback/volume", json={"volume": 50, "muted": False}).json()
         assert snap["volume"] == 50
 
-        # Priority interrupt & skip restore
+        # Priority interrupt drops t1 and advances straight to t3 on skip
         snap = client.post("/api/queue/priority", json={"track_id": t2["id"]}).json()
         assert snap["active_tier"] == "priority"
         assert snap["track_id"] == t2["id"]
-        assert snap["interrupted"] is True
 
         snap = client.post("/api/playback/skip").json()
         assert snap["active_tier"] == "normal"
-        assert snap["track_id"] == t1["id"]
-        assert snap["interrupted"] is False
+        assert snap["track_id"] == t3["id"]
 
         # Deleting active track stops playback cleanly
-        del_resp = client.delete(f"/api/tracks/{t1['id']}")
+        del_resp = client.delete(f"/api/tracks/{t3['id']}")
         assert del_resp.status_code == 200
         state = client.get("/api/state").json()
         assert state["status"] == "stopped"
         assert state["track_id"] is None
+
+
+def test_web_radio_channels_clear_and_folder_bulk_add(app_config: AppConfig) -> None:
+    app = build_app(app_config, mock_auto_eof=False)
+    with TestClient(app) as client:
+        channels = client.get("/api/channels").json()["channels"]
+        assert [c["channel_slot"] for c in channels] == [1, 2, 3]
+        ch1_id = channels[0]["id"]
+
+        # Cannot delete a permanent channel (403)
+        del_ch = client.delete(f"/api/playlists/{ch1_id}")
+        assert del_ch.status_code == 403
+
+        # Rename channel
+        ren = client.patch(f"/api/playlists/{ch1_id}", json={"name": "Jazz FM"})
+        assert ren.status_code == 200
+        assert ren.json()["name"] == "Jazz FM"
+
+        # Upload tracks into subfolder and add whole subfolder to Channel 1
+        client.post(
+            "/api/tracks/upload",
+            content=make_wav_bytes(10.0),
+            headers={"X-Filename": "j1.wav", "X-Folder": "jazz"},
+        )
+        client.post(
+            "/api/tracks/upload",
+            content=make_wav_bytes(10.0),
+            headers={"X-Filename": "j2.wav", "X-Folder": "jazz/smooth"},
+        )
+
+        bulk = client.post(
+            f"/api/playlists/{ch1_id}/folders",
+            json={"folder": "jazz", "recursive": True},
+        )
+        assert bulk.status_code == 200
+        assert bulk.json()["added_count"] == 2
+
+        # Select channel 1 -> plays shuffled
+        snap = client.post("/api/channels/1/select").json()
+        assert snap["active_channel"] == 1
+        assert snap["status"] == "playing"
+        assert len(snap["normal_queue"]) == 1
+
+        # Clear channel tracks without deleting channel
+        cleared = client.delete(f"/api/playlists/{ch1_id}/tracks")
+        assert cleared.status_code == 200
+        assert cleared.json()["track_count"] == 0
+        assert client.get(f"/api/playlists/{ch1_id}").status_code == 200
 
 
 def test_web_subfolders_manual_rescan_and_shuffle_api(app_config: AppConfig) -> None:

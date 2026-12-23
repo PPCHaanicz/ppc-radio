@@ -79,27 +79,28 @@ def test_normal_queue_autoplay_skip_and_eof(app_config: AppConfig) -> None:
     asyncio.run(run())
 
 
-def test_priority_interrupt_resumes_normal_track_and_volume(app_config: AppConfig) -> None:
+def test_priority_interrupt_drops_current_song_and_advances_to_next_in_queue(
+    app_config: AppConfig,
+) -> None:
     async def run() -> None:
         store, audio, power, bus, ctrl = await _setup_controller(app_config)
         try:
-            song = await store.ingest_stream(bytes_to_chunks(make_wav_bytes(120.0)), "song.wav")
+            song1 = await store.ingest_stream(bytes_to_chunks(make_wav_bytes(120.0)), "song1.wav")
+            song2 = await store.ingest_stream(bytes_to_chunks(make_wav_bytes(90.0)), "song2.wav")
             alert1 = await store.ingest_stream(bytes_to_chunks(make_wav_bytes(5.0)), "alert1.wav")
             alert2 = await store.ingest_stream(bytes_to_chunks(make_wav_bytes(4.0)), "alert2.wav")
 
             # Lower normal volume below priority_min_volume (80)
             await ctrl.set_volume(40)
-            await ctrl.play_track(song.id)
+            await ctrl.enqueue(song1.id)
+            await ctrl.enqueue(song2.id)
             audio.set_simulated_position(42.5)
 
-            # Trigger first priority interrupt
+            # Trigger first priority interrupt mid-song1
             snap = await ctrl.play_priority(alert1.id)
             assert snap.active_tier == QueueTier.PRIORITY
             assert snap.current_item is not None
             assert snap.current_item.track.id == alert1.id
-            assert snap.interrupted is True
-            assert snap.interrupted_track is not None
-            assert snap.interrupted_track.id == song.id
             # Priority floor raised volume from 40 -> 80
             assert snap.volume == 80
             assert audio.volume == 80
@@ -119,20 +120,19 @@ def test_priority_interrupt_resumes_normal_track_and_volume(app_config: AppConfi
             assert snap.current_item.track.id == alert2.id
             assert snap.volume == 80
 
-            # Second priority finishes -> restores normal track at 42.5s and restores volume to 40
+            # Second priority finishes -> skips dropped song1, goes straight to song2 at 0.0s, restores volume to 40
             await audio.simulate_eof()
             snap = await ctrl.get_snapshot()
             assert snap.active_tier == QueueTier.NORMAL
             assert snap.status == PlaybackStatus.PLAYING
             assert snap.current_item is not None
-            assert snap.current_item.track.id == song.id
-            assert snap.interrupted is False
+            assert snap.current_item.track.id == song2.id
             assert snap.volume == 40
             assert audio.volume == 40
 
             last_path, last_start, last_paused = audio.load_history[-1]
-            assert last_path == store.track_path(song)
-            assert last_start == pytest.approx(42.5, abs=0.1)
+            assert last_path == store.track_path(song2)
+            assert last_start == 0.0
             assert last_paused is False
         finally:
             await _teardown(store, audio, power, bus, ctrl)
@@ -140,7 +140,7 @@ def test_priority_interrupt_resumes_normal_track_and_volume(app_config: AppConfi
     asyncio.run(run())
 
 
-def test_priority_interrupt_preserves_paused_state_and_skip_restores(app_config: AppConfig) -> None:
+def test_priority_interrupt_with_empty_queue_stops_on_skip(app_config: AppConfig) -> None:
     async def run() -> None:
         store, audio, power, bus, ctrl = await _setup_controller(app_config)
         try:
@@ -149,21 +149,73 @@ def test_priority_interrupt_preserves_paused_state_and_skip_restores(app_config:
 
             await ctrl.play_track(song.id)
             audio.set_simulated_position(15.0)
-            await ctrl.pause()
 
             snap = await ctrl.play_priority(alert.id)
             assert snap.status == PlaybackStatus.PLAYING
             assert snap.active_tier == QueueTier.PRIORITY
 
-            # Skipping priority alert restores paused normal track at 15.0s
+            # Skipping priority alert with nothing left in normal_queue stops cleanly (does NOT resume song)
             snap = await ctrl.skip()
+            assert snap.status == PlaybackStatus.STOPPED
+            assert snap.current_item is None
+        finally:
+            await _teardown(store, audio, power, bus, ctrl)
+
+    asyncio.run(run())
+
+
+def test_switch_channel_stops_clears_shuffles_and_plays(app_config: AppConfig) -> None:
+    import random
+
+    async def run() -> None:
+        store, audio, power, bus, ctrl = await _setup_controller(app_config)
+        try:
+            ch1 = await store.get_channel(1)
+            ch2 = await store.get_channel(2)
+            assert ch1 is not None and ch2 is not None
+
+            ch1_tracks = []
+            for i in range(6):
+                t = await store.ingest_stream(
+                    bytes_to_chunks(make_wav_bytes(10.0)), f"ch1_{i}.wav"
+                )
+                ch1_tracks.append(t)
+                await store.add_track_to_playlist(ch1.id, t.id)
+
+            ch2_track = await store.ingest_stream(
+                bytes_to_chunks(make_wav_bytes(10.0)), "ch2_0.wav"
+            )
+            await store.add_track_to_playlist(ch2.id, ch2_track.id)
+
+            alert = await store.ingest_stream(bytes_to_chunks(make_wav_bytes(5.0)), "alert.wav")
+            await ctrl.play_priority(alert.id)
+
+            # Switching to Channel 1 clears active priority, shuffles ch1, and plays immediately
+            random.seed(42)
+            snap = await ctrl.switch_channel(1)
+            assert snap.active_channel == 1
+            assert snap.status == PlaybackStatus.PLAYING
             assert snap.active_tier == QueueTier.NORMAL
-            assert snap.status == PlaybackStatus.PAUSED
+            assert len(snap.priority_queue) == 0
             assert snap.current_item is not None
-            assert snap.current_item.track.id == song.id
-            _, last_start, last_paused = audio.load_history[-1]
-            assert last_start == pytest.approx(15.0, abs=0.1)
-            assert last_paused is True
+            queued_ids = [snap.current_item.track.id] + [
+                item.track.id for item in snap.normal_queue
+            ]
+            assert sorted(queued_ids) == sorted(t.id for t in ch1_tracks)
+            assert queued_ids != [t.id for t in ch1_tracks]
+
+            # Switching to Channel 2 replaces queue completely with ch2
+            snap2 = await ctrl.switch_channel(2)
+            assert snap2.active_channel == 2
+            assert snap2.current_item is not None
+            assert snap2.current_item.track.id == ch2_track.id
+            assert len(snap2.normal_queue) == 0
+
+            # Switching to empty Channel 3 stops playback cleanly
+            snap3 = await ctrl.switch_channel(3)
+            assert snap3.active_channel == 3
+            assert snap3.status == PlaybackStatus.STOPPED
+            assert snap3.current_item is None
         finally:
             await _teardown(store, audio, power, bus, ctrl)
 

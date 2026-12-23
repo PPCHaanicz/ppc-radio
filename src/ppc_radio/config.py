@@ -61,6 +61,8 @@ class HardwareConfig:
     power_controller: str = "noop"  # "noop" or "pi_amp"
     idle_standby_seconds: float = 30.0
     amp_standby_gpio_pin: int | None = None
+    # Optional mapping of radio channel slot (1, 2, 3) -> BCM GPIO pin for Pi buttons
+    channel_gpio_pins: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,10 +131,15 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     )
 
     pin_raw = hardware_raw.get("amp_standby_gpio_pin")
+    ch_pins_raw = hardware_raw.get("channel_gpio_pins", {})
+    channel_gpio_pins = tuple(
+        sorted((int(slot), int(pin)) for slot, pin in ch_pins_raw.items())
+    )
     hardware = HardwareConfig(
         power_controller=str(hardware_raw.get("power_controller", "noop")),
         idle_standby_seconds=float(hardware_raw.get("idle_standby_seconds", 30.0)),
         amp_standby_gpio_pin=int(pin_raw) if pin_raw is not None else None,
+        channel_gpio_pins=channel_gpio_pins,
     )
 
     playback = PlaybackConfig(

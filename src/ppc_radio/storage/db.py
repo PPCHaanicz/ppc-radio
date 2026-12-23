@@ -8,9 +8,9 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
-from ppc_radio.domain.models import Playlist, Track
+from ppc_radio.domain.models import RADIO_CHANNEL_SLOTS, Playlist, Track
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
@@ -36,6 +36,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE TABLE IF NOT EXISTS playlists (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL UNIQUE,
+        channel_slot INTEGER UNIQUE,
         created_at TEXT NOT NULL
     )
     """,
@@ -62,6 +63,10 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
 
 class DuplicatePlaylistError(ValueError):
     """Raised when creating or renaming a playlist to a name that already exists."""
+
+
+class PermanentPlaylistError(ValueError):
+    """Raised when attempting to delete a permanent radio channel playlist."""
 
 
 class NotFoundError(LookupError):
@@ -97,6 +102,7 @@ class Database:
             conn.row_factory = sqlite3.Row
             self._apply_pragmas(conn)
             self._migrate(conn)
+            self._ensure_radio_channels(conn)
             self._conn = conn
 
     def close(self) -> None:
@@ -154,6 +160,60 @@ class Database:
                     conn.execute("ROLLBACK;")
                 raise
 
+        if current_version < 3:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                pl_cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(playlists);").fetchall()
+                }
+                if "channel_slot" not in pl_cols:
+                    # SQLite cannot add a UNIQUE column directly via ALTER TABLE; add column + unique index
+                    conn.execute(
+                        "ALTER TABLE playlists ADD COLUMN channel_slot INTEGER;"
+                    )
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_playlists_channel_slot "
+                    "ON playlists(channel_slot) WHERE channel_slot IS NOT NULL;"
+                )
+                conn.execute("PRAGMA user_version = 3;")
+                conn.execute("COMMIT;")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+
+    @staticmethod
+    def _ensure_radio_channels(conn: sqlite3.Connection) -> None:
+        """Guarantee that the permanent radio channel playlists (1..3) always exist."""
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            for slot in RADIO_CHANNEL_SLOTS:
+                existing = conn.execute(
+                    "SELECT 1 FROM playlists WHERE channel_slot = ?", (slot,)
+                ).fetchone()
+                if existing:
+                    continue
+
+                base_name = f"Channel {slot}"
+                name = base_name
+                suffix = 1
+                while conn.execute(
+                    "SELECT 1 FROM playlists WHERE name = ?", (name,)
+                ).fetchone():
+                    suffix += 1
+                    name = f"{base_name} ({suffix})"
+
+                conn.execute(
+                    "INSERT INTO playlists (id, name, channel_slot, created_at) VALUES (?, ?, ?, ?)",
+                    (f"channel-{slot}", name, slot, utc_now_iso()),
+                )
+            conn.execute("COMMIT;")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+
     # ------------------------------------------------------------------
     # Tracks
     # ------------------------------------------------------------------
@@ -199,12 +259,23 @@ class Database:
             ).fetchone()
             return self._row_to_track(row) if row else None
 
-    def list_tracks(self, *, folder: str | None = None) -> list[Track]:
+    def list_tracks(
+        self, *, folder: str | None = None, recursive: bool = False
+    ) -> list[Track]:
         with self._lock:
             conn = self._require_conn()
             if folder is None:
                 rows = conn.execute(
                     "SELECT * FROM tracks ORDER BY folder ASC, created_at DESC, title ASC"
+                ).fetchall()
+            elif recursive and folder:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM tracks
+                    WHERE folder = ? OR folder LIKE ?
+                    ORDER BY folder ASC, title ASC
+                    """,
+                    (folder, f"{folder}/%"),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -319,7 +390,13 @@ class Database:
         with self._lock:
             conn = self._require_conn()
             pl_rows = conn.execute(
-                "SELECT id, name, created_at FROM playlists ORDER BY name ASC"
+                """
+                SELECT id, name, channel_slot, created_at
+                FROM playlists
+                ORDER BY CASE WHEN channel_slot IS NULL THEN 1 ELSE 0 END,
+                         channel_slot ASC,
+                         name ASC
+                """
             ).fetchall()
             playlists: list[Playlist] = []
             for pl_row in pl_rows:
@@ -328,17 +405,57 @@ class Database:
                     Playlist(
                         id=pl_row["id"],
                         name=pl_row["name"],
+                        channel_slot=pl_row["channel_slot"],
                         created_at=pl_row["created_at"],
                         tracks=tracks,
                     )
                 )
             return playlists
 
+    def list_channels(self) -> list[Playlist]:
+        with self._lock:
+            conn = self._require_conn()
+            pl_rows = conn.execute(
+                """
+                SELECT id, name, channel_slot, created_at
+                FROM playlists
+                WHERE channel_slot IS NOT NULL
+                ORDER BY channel_slot ASC
+                """
+            ).fetchall()
+            return [
+                Playlist(
+                    id=r["id"],
+                    name=r["name"],
+                    channel_slot=r["channel_slot"],
+                    created_at=r["created_at"],
+                    tracks=self._get_playlist_tracks_locked(conn, r["id"]),
+                )
+                for r in pl_rows
+            ]
+
+    def get_channel(self, channel_slot: int) -> Playlist | None:
+        with self._lock:
+            conn = self._require_conn()
+            pl_row = conn.execute(
+                "SELECT id, name, channel_slot, created_at FROM playlists WHERE channel_slot = ?",
+                (channel_slot,),
+            ).fetchone()
+            if pl_row is None:
+                return None
+            return Playlist(
+                id=pl_row["id"],
+                name=pl_row["name"],
+                channel_slot=pl_row["channel_slot"],
+                created_at=pl_row["created_at"],
+                tracks=self._get_playlist_tracks_locked(conn, pl_row["id"]),
+            )
+
     def get_playlist(self, playlist_id: str) -> Playlist | None:
         with self._lock:
             conn = self._require_conn()
             pl_row = conn.execute(
-                "SELECT id, name, created_at FROM playlists WHERE id = ?",
+                "SELECT id, name, channel_slot, created_at FROM playlists WHERE id = ?",
                 (playlist_id,),
             ).fetchone()
             if pl_row is None:
@@ -347,6 +464,7 @@ class Database:
             return Playlist(
                 id=pl_row["id"],
                 name=pl_row["name"],
+                channel_slot=pl_row["channel_slot"],
                 created_at=pl_row["created_at"],
                 tracks=tracks,
             )
@@ -386,6 +504,17 @@ class Database:
             conn = self._require_conn()
             conn.execute("BEGIN IMMEDIATE;")
             try:
+                row = conn.execute(
+                    "SELECT channel_slot FROM playlists WHERE id = ?", (playlist_id,)
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK;")
+                    return False
+                if row["channel_slot"] is not None:
+                    conn.execute("ROLLBACK;")
+                    raise PermanentPlaylistError(
+                        f"Radio channel {row['channel_slot']} is permanent and cannot be deleted."
+                    )
                 cur = conn.execute("DELETE FROM playlists WHERE id = ?", (playlist_id,))
                 conn.execute("COMMIT;")
                 return cur.rowcount > 0
@@ -395,6 +524,11 @@ class Database:
                 raise
 
     def add_track_to_playlist(self, playlist_id: str, track_id: str) -> Playlist:
+        return self.add_tracks_to_playlist(playlist_id, [track_id])
+
+    def add_tracks_to_playlist(
+        self, playlist_id: str, track_ids: list[str]
+    ) -> Playlist:
         with self._lock:
             conn = self._require_conn()
             conn.execute("BEGIN IMMEDIATE;")
@@ -404,19 +538,20 @@ class Database:
                 ).fetchone():
                     conn.execute("ROLLBACK;")
                     raise NotFoundError(f"Playlist not found: {playlist_id}")
-                if not conn.execute(
-                    "SELECT 1 FROM tracks WHERE id = ?", (track_id,)
-                ).fetchone():
-                    conn.execute("ROLLBACK;")
-                    raise NotFoundError(f"Track not found: {track_id}")
                 next_pos = conn.execute(
                     "SELECT COALESCE(MAX(position) + 1, 0) FROM playlist_tracks WHERE playlist_id = ?",
                     (playlist_id,),
                 ).fetchone()[0]
-                conn.execute(
-                    "INSERT INTO playlist_tracks (playlist_id, position, track_id) VALUES (?, ?, ?)",
-                    (playlist_id, next_pos, track_id),
-                )
+                for offset, tid in enumerate(track_ids):
+                    if not conn.execute(
+                        "SELECT 1 FROM tracks WHERE id = ?", (tid,)
+                    ).fetchone():
+                        conn.execute("ROLLBACK;")
+                        raise NotFoundError(f"Track not found: {tid}")
+                    conn.execute(
+                        "INSERT INTO playlist_tracks (playlist_id, position, track_id) VALUES (?, ?, ?)",
+                        (playlist_id, next_pos + offset, tid),
+                    )
                 conn.execute("COMMIT;")
             except Exception:
                 if conn.in_transaction:
@@ -425,6 +560,9 @@ class Database:
             pl = self.get_playlist(playlist_id)
             assert pl is not None
             return pl
+
+    def clear_playlist_tracks(self, playlist_id: str) -> Playlist:
+        return self.set_playlist_tracks(playlist_id, [])
 
     def remove_track_from_playlist(self, playlist_id: str, position: int) -> Playlist:
         with self._lock:

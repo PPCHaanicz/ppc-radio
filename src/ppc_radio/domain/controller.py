@@ -1,4 +1,4 @@
-"""PlaybackController: playlists, two-tier queue, priority interrupts, and debounced persistence."""
+"""PlaybackController: radio channels, playlists, two-tier queue, priority interrupts, and debounced persistence."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from ppc_radio.audio.base import AudioBackend
 from ppc_radio.config import AudioConfig, PlaybackConfig
 from ppc_radio.domain.events import EventBus
 from ppc_radio.domain.models import (
-    InterruptedState,
+    RADIO_CHANNEL_SLOTS,
     PlaybackSnapshot,
     PlaybackStatus,
     QueueItem,
@@ -51,7 +51,7 @@ class PlaybackController:
         self._normal_queue: deque[QueueItem] = deque()
         self._priority_queue: deque[QueueItem] = deque()
         self._current_item: QueueItem | None = None
-        self._interrupted_state: InterruptedState | None = None
+        self._active_channel: int | None = None
 
         self._status: PlaybackStatus = PlaybackStatus.STOPPED
         self._position_sec: float = 0.0
@@ -131,16 +131,13 @@ class PlaybackController:
             status=self._status,
             current_item=self._current_item,
             active_tier=self._current_item.tier if self._current_item else None,
+            active_channel=self._active_channel,
             position_sec=pos,
             duration_sec=duration,
             volume=self._volume,
             muted=self._muted,
             normal_queue=tuple(self._normal_queue),
             priority_queue=tuple(self._priority_queue),
-            interrupted=self._interrupted_state is not None,
-            interrupted_track=(
-                self._interrupted_state.queue_item.track if self._interrupted_state else None
-            ),
             server_timestamp=now,
         )
 
@@ -150,11 +147,51 @@ class PlaybackController:
         return snap
 
     # ------------------------------------------------------------------
+    # Radio Channel Switching (called by Web API or future Pi GPIO buttons)
+    # ------------------------------------------------------------------
+
+    async def switch_channel(self, channel_slot: int) -> PlaybackSnapshot:
+        """Switch to radio channel 1..3: stop playback, clear queues, shuffle channel, and play."""
+        if channel_slot not in RADIO_CHANNEL_SLOTS:
+            raise ValueError(f"Channel slot must be one of {RADIO_CHANNEL_SLOTS}.")
+        channel = await self._media_store.get_channel(channel_slot)
+        if channel is None:
+            raise NotFoundError(f"Radio channel {channel_slot} not found.")
+
+        tracks = list(channel.tracks)
+        if len(tracks) > 1:
+            random.shuffle(tracks)
+
+        async with self._lock:
+            await self._restore_pre_priority_volume_locked()
+            self._normal_queue.clear()
+            self._priority_queue.clear()
+            await self._stop_deck_locked()
+
+            self._active_channel = channel_slot
+            items = [
+                QueueItem(uid=uuid.uuid4().hex, track=t, tier=QueueTier.NORMAL)
+                for t in tracks
+            ]
+            if items:
+                first, rest = items[0], items[1:]
+                self._normal_queue.extend(rest)
+                await self._start_item_locked(first, start_sec=0.0, paused=False)
+
+            logger.info(
+                "Switched to radio channel %d (%s, %d tracks).",
+                channel_slot,
+                channel.name,
+                len(items),
+            )
+            return self._emit_state_locked()
+
+    # ------------------------------------------------------------------
     # Playback Commands
     # ------------------------------------------------------------------
 
     async def play_track(self, track_id: str) -> PlaybackSnapshot:
-        """Play a normal track immediately (or queue as next resumed track if priority is active)."""
+        """Play a normal track immediately (or place next in queue if priority is active)."""
         track = await self._media_store.get_track(track_id)
         if track is None:
             raise NotFoundError(f"Track not found: {track_id}")
@@ -162,13 +199,10 @@ class PlaybackController:
         async with self._lock:
             item = QueueItem(uid=uuid.uuid4().hex, track=track, tier=QueueTier.NORMAL)
             if self._current_item is not None and self._current_item.tier == QueueTier.PRIORITY:
-                # Do not cut off an active priority alert; set this track to play once priority ends.
-                self._interrupted_state = InterruptedState(
-                    queue_item=item,
-                    position_sec=0.0,
-                    was_playing=True,
-                )
+                # Do not cut off an active priority alert; play this track immediately after it.
+                self._normal_queue.appendleft(item)
             else:
+                self._active_channel = None
                 await self._start_item_locked(item, start_sec=0.0, paused=False)
             return self._emit_state_locked()
 
@@ -208,23 +242,18 @@ class PlaybackController:
                 for t in tracks
             ]
             if replace:
+                self._active_channel = playlist.channel_slot
                 self._normal_queue.clear()
                 if not items:
                     if self._current_item is not None and self._current_item.tier == QueueTier.NORMAL:
                         await self._stop_deck_locked()
-                    elif self._current_item is not None and self._current_item.tier == QueueTier.PRIORITY:
-                        self._interrupted_state = None
                     return self._emit_state_locked()
 
-                first, rest = items[0], items[1:]
-                self._normal_queue.extend(rest)
                 if self._current_item is not None and self._current_item.tier == QueueTier.PRIORITY:
-                    self._interrupted_state = InterruptedState(
-                        queue_item=first,
-                        position_sec=0.0,
-                        was_playing=True,
-                    )
+                    self._normal_queue.extend(items)
                 else:
+                    first, rest = items[0], items[1:]
+                    self._normal_queue.extend(rest)
                     await self._start_item_locked(first, start_sec=0.0, paused=False)
             else:
                 if not items:
@@ -237,31 +266,20 @@ class PlaybackController:
             return self._emit_state_locked()
 
     async def play_priority(self, track_id: str) -> PlaybackSnapshot:
-        """Interrupt active normal playback (saving timestamp) and play/queue a priority track."""
+        """Interrupt active normal track (dropping it) and play/queue a priority track.
+
+        Once the priority queue drains, playback advances straight to the next track
+        in `normal_queue` rather than resuming the cut-off song.
+        """
         track = await self._media_store.get_track(track_id)
         if track is None:
             raise NotFoundError(f"Track not found: {track_id}")
 
         async with self._lock:
             priority_item = QueueItem(uid=uuid.uuid4().hex, track=track, tier=QueueTier.PRIORITY)
-
-            # Save currently active normal track so we can resume cleanly after priority drains
-            if (
-                self._current_item is not None
-                and self._current_item.tier == QueueTier.NORMAL
-                and self._interrupted_state is None
-            ):
-                pos = self._clamp_position(await self._audio.get_time_pos())
-                self._interrupted_state = InterruptedState(
-                    queue_item=self._current_item,
-                    position_sec=pos,
-                    was_playing=(self._status == PlaybackStatus.PLAYING),
-                    previous_volume=self._volume,
-                )
-
             self._priority_queue.append(priority_item)
 
-            # If no priority track is currently playing, dispatch immediately
+            # If no priority track is currently playing, cut off normal playback immediately
             if self._current_item is None or self._current_item.tier != QueueTier.PRIORITY:
                 next_priority = self._priority_queue.popleft()
                 await self._apply_priority_volume_floor_locked()
@@ -287,7 +305,6 @@ class PlaybackController:
                 self._position_anchor = time.time()
                 self._status = PlaybackStatus.PLAYING
             elif self._current_item is None:
-                # If stopped with queued items, start playing
                 await self._advance_locked()
             return self._emit_state_locked()
 
@@ -310,7 +327,7 @@ class PlaybackController:
 
     async def stop_playback(self) -> PlaybackSnapshot:
         async with self._lock:
-            self._interrupted_state = None
+            self._active_channel = None
             await self._restore_pre_priority_volume_locked()
             await self._stop_deck_locked()
             return self._emit_state_locked()
@@ -326,7 +343,7 @@ class PlaybackController:
             return self._emit_state_locked()
 
     async def skip(self) -> PlaybackSnapshot:
-        """Skip active track (priority drops to next priority or resumes interrupted normal track)."""
+        """Skip active track (drains priority queue first, then advances straight to next queued track)."""
         async with self._lock:
             await self._advance_locked()
             return self._emit_state_locked()
@@ -378,20 +395,6 @@ class PlaybackController:
                     track=track,
                     tier=self._current_item.tier,
                 )
-            if (
-                self._interrupted_state is not None
-                and self._interrupted_state.queue_item.track.id == track.id
-            ):
-                self._interrupted_state = InterruptedState(
-                    queue_item=QueueItem(
-                        uid=self._interrupted_state.queue_item.uid,
-                        track=track,
-                        tier=self._interrupted_state.queue_item.tier,
-                    ),
-                    position_sec=self._interrupted_state.position_sec,
-                    was_playing=self._interrupted_state.was_playing,
-                    previous_volume=self._interrupted_state.previous_volume,
-                )
             return self._emit_state_locked()
 
     async def set_volume(self, level: int) -> PlaybackSnapshot:
@@ -412,7 +415,7 @@ class PlaybackController:
             return self._emit_state_locked()
 
     async def handle_track_deleted(self, track_id: str) -> PlaybackSnapshot:
-        """Remove a deleted track from queues/interrupted state, skipping if active."""
+        """Remove a deleted track from queues, skipping if currently playing."""
         async with self._lock:
             self._normal_queue = deque(
                 i for i in self._normal_queue if i.track.id != track_id
@@ -420,11 +423,6 @@ class PlaybackController:
             self._priority_queue = deque(
                 i for i in self._priority_queue if i.track.id != track_id
             )
-            if (
-                self._interrupted_state is not None
-                and self._interrupted_state.queue_item.track.id == track_id
-            ):
-                self._interrupted_state = None
 
             if self._current_item is not None and self._current_item.track.id == track_id:
                 await self._advance_locked()
@@ -478,24 +476,13 @@ class PlaybackController:
         # 2. Priority queue is empty: restore any temporary priority volume boost
         await self._restore_pre_priority_volume_locked()
 
-        # 3. Resume interrupted normal track at its saved timestamp and play/pause state
-        if self._interrupted_state is not None:
-            interrupted = self._interrupted_state
-            self._interrupted_state = None
-            await self._start_item_locked(
-                interrupted.queue_item,
-                start_sec=interrupted.position_sec,
-                paused=not interrupted.was_playing,
-            )
-            return
-
-        # 4. Otherwise advance normal queue
+        # 3. Advance straight to the next track in the normal queue
         if self._normal_queue:
             next_normal = self._normal_queue.popleft()
             await self._start_item_locked(next_normal, start_sec=0.0, paused=False)
             return
 
-        # 5. Nothing left to play
+        # 4. Nothing left to play
         await self._stop_deck_locked()
 
     async def _apply_priority_volume_floor_locked(self) -> None:

@@ -20,6 +20,11 @@ priority_min_volume = 65
 power_controller = "pi_amp"
 idle_standby_seconds = 30.0
 amp_standby_gpio_pin = 25
+# Future GPIO button pins per radio channel slot (BCM numbering):
+# [hardware.channel_gpio_pins]
+# "1" = 17
+# "2" = 27
+# "3" = 22
 
 [playback]
 sync_interval_seconds = 5.0

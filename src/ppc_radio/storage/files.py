@@ -593,6 +593,12 @@ class MediaStore:
     async def list_playlists(self) -> list[Playlist]:
         return await asyncio.to_thread(self._db.list_playlists)
 
+    async def list_channels(self) -> list[Playlist]:
+        return await asyncio.to_thread(self._db.list_channels)
+
+    async def get_channel(self, channel_slot: int) -> Playlist | None:
+        return await asyncio.to_thread(self._db.get_channel, channel_slot)
+
     async def get_playlist(self, playlist_id: str) -> Playlist | None:
         return await asyncio.to_thread(self._db.get_playlist, playlist_id)
 
@@ -607,6 +613,22 @@ class MediaStore:
 
     async def add_track_to_playlist(self, playlist_id: str, track_id: str) -> Playlist:
         return await asyncio.to_thread(self._db.add_track_to_playlist, playlist_id, track_id)
+
+    async def add_folder_to_playlist(
+        self, playlist_id: str, folder: str, *, recursive: bool = True
+    ) -> tuple[Playlist, int]:
+        norm = normalize_folder(folder)
+        tracks = await asyncio.to_thread(
+            self._db.list_tracks, folder=norm, recursive=(recursive and bool(norm))
+        )
+        track_ids = [t.id for t in tracks]
+        playlist = await asyncio.to_thread(
+            self._db.add_tracks_to_playlist, playlist_id, track_ids
+        )
+        return playlist, len(track_ids)
+
+    async def clear_playlist_tracks(self, playlist_id: str) -> Playlist:
+        return await asyncio.to_thread(self._db.clear_playlist_tracks, playlist_id)
 
     async def remove_track_from_playlist(self, playlist_id: str, position: int) -> Playlist:
         return await asyncio.to_thread(
