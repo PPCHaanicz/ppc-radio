@@ -83,6 +83,15 @@ async def _chunked_request_stream(request: Request) -> AsyncIterator[bytes]:
                 yield chunk[offset : offset + STREAM_CHUNK_SIZE]
 
 
+class RevalidatingStaticFiles(StaticFiles):
+    """StaticFiles that asks browsers to revalidate via ETag/Last-Modified on reload."""
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache, must-revalidate"
+        return response
+
+
 # ----------------------------------------------------------------------
 # Route Handlers
 # ----------------------------------------------------------------------
@@ -90,7 +99,10 @@ async def _chunked_request_stream(request: Request) -> AsyncIterator[bytes]:
 
 async def index(request: Request) -> Response:
     del request
-    return FileResponse(STATIC_DIR / "index.html")
+    return FileResponse(
+        STATIC_DIR / "index.html",
+        headers={"Cache-Control": "no-cache, must-revalidate"},
+    )
 
 
 async def health(request: Request) -> JSONResponse:
@@ -609,7 +621,11 @@ def create_app(ctx: AppContext) -> Starlette:
         ),
         Route("/api/playlists/{playlist_id}/play", play_playlist, methods=["POST"]),
         # Vendored static LAN assets
-        Mount("/static", app=StaticFiles(directory=str(STATIC_DIR)), name="static"),
+        Mount(
+            "/static",
+            app=RevalidatingStaticFiles(directory=str(STATIC_DIR)),
+            name="static",
+        ),
     ]
 
     app = Starlette(debug=False, routes=routes, lifespan=lifespan)
